@@ -1,6 +1,6 @@
 // Review notes: advisory, non-scored information shown next to the findings. They match the advisory panels on the PBIX A11y website (tab order notes, groups, default group names) plus bookmark notes. Nothing here changes the score or the finding count.
 
-import { getBookmarkNotes, getTabOrderNotesForPage, isVisualGroup, type AnalysisResult, type BookmarkNote, type PageReport, type TabOrderNote } from "./rulesEngine";
+import { describeVisual, getBookmarkNotes, getNeverShownVisuals, getTabOrderNotesForPage, isVisualGroup, type AnalysisResult, type BookmarkNote, type PageReport, type TabOrderNote } from "./rulesEngine";
 import { findDefaultGroupNames, type DefaultGroupName } from "./group-names";
 
 export interface ReviewNotes {
@@ -12,6 +12,16 @@ export interface ReviewNotes {
   defaultGroupNames: DefaultGroupName[];
   /** One note per bookmark: its page, what it shows and hides, and any overlapping visuals. */
   bookmarks: BookmarkNote[];
+  /** Per page, visuals hidden when the page opens that no bookmark ever shows. Names are collapsed with a count, for example "Shape (no title, no fields) (2)". */
+  neverShown: { pageName: string; visuals: string[] }[];
+}
+
+export const NEVER_SHOWN_TEXT = "These visuals are hidden when the page opens and no bookmark shows them, so report users never see them. They are not counted in page density. If they are leftovers, you can delete them.";
+
+function countNames(names: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const n of names) counts.set(n, (counts.get(n) ?? 0) + 1);
+  return [...counts].map(([n, c]) => (c > 1 ? `${n} (${c})` : n));
 }
 
 export const GROUPS_ADVISORY_TEXT = "This report contains groups. Purely decorative elements inside a group, such as background shapes or divider lines, should be hidden in the Tab order pane so keyboard and screen reader users skip them. This cannot be checked automatically.";
@@ -37,11 +47,14 @@ export function buildReviewNotes(result: AnalysisResult, pages: PageReport[], op
     groupCount: pages.reduce((total, p) => total + p.visuals.filter((v) => isVisualGroup(v.visual)).length, 0),
     defaultGroupNames: findDefaultGroupNames(scoped),
     bookmarks: filtered,
+    neverShown: pages
+      .map((p) => ({ pageName: p.page.displayName, visuals: countNames(getNeverShownVisuals(p.page, result.bookmarks ?? []).map((v) => describeVisual(v))) }))
+      .filter((n) => n.visuals.length > 0),
   };
 }
 
 export function hasReviewNotes(notes: ReviewNotes): boolean {
-  return notes.tabOrder.length > 0 || notes.groupCount > 0 || notes.defaultGroupNames.length > 0 || notes.bookmarks.length > 0;
+  return notes.tabOrder.length > 0 || notes.groupCount > 0 || notes.defaultGroupNames.length > 0 || notes.bookmarks.length > 0 || notes.neverShown.length > 0;
 }
 
 /** Plain-text lines for one bookmark note, used by the terminal output. */

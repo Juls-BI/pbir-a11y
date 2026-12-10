@@ -76,12 +76,14 @@ test("a bookmark that changes no visuals says it may store filters or the page o
   assert.match(note.message, /does not show or hide any visuals/);
 });
 
-test("a bookmark saved for selected visuals only ignores every other visual", () => {
+test("a bookmark saved for selected visuals only changes the visuals it stores and leaves the rest as they are", () => {
+  // Mirrors the real "Capacity" bookmark: targetVisualNames names only the button, but the bookmark stores and changes the chart and the table too.
   const report = makeReport([togglePage()]);
-  report.bookmarks = [bookmark({ id: "b1", name: "Selected", targetVisuals: ["title"], hiddenVisuals: ["chart"] })];
+  report.bookmarks = [bookmark({ id: "b1", name: "Selected", targetVisuals: ["title"], hiddenVisuals: ["chart"], shownVisuals: ["table"] })];
   const [note] = getBookmarkNotes(report);
   assert.equal(note.selectedVisualsOnly, true);
-  assert.deepEqual(note.hides, []);
+  assert.deepEqual(note.hides, ['Clustered column chart "Sales by month"']);
+  assert.deepEqual(note.shows, ['Matrix "Sales table"']);
   assert.match(note.message, /selected visuals only/);
 });
 
@@ -133,4 +135,47 @@ test("bookmarks are read from a PBIR project on disk, in bookmarks.json order, w
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// Six large charts in pairs that take turns in one position: only three are on screen at a time.
+function busyTogglePage() {
+  const visuals = [];
+  for (let i = 0; i < 3; i += 1) {
+    const x = 20 + i * 410;
+    visuals.push(makeVisual({ id: `chart${i}`, type: "clusteredColumnChart", x, y: 20, width: 400, height: 680, titleText: `Chart ${i}` }));
+    const table = makeVisual({ id: `table${i}`, type: "pivotTable", x, y: 20, width: 400, height: 680, titleText: `Table ${i}` });
+    table.isHiddenByDefault = true;
+    visuals.push(table);
+  }
+  return makePage("Page", visuals);
+}
+
+test("page density only counts visuals that are on screen at the same time", () => {
+  const report = makeReport([busyTogglePage()]);
+  report.bookmarks = [
+    bookmark({ id: "b1", name: "Charts", hiddenVisuals: ["table0", "table1", "table2"], shownVisuals: ["chart0", "chart1", "chart2"] }),
+    bookmark({ id: "b2", name: "Tables", hiddenVisuals: ["chart0", "chart1", "chart2"], shownVisuals: ["table0", "table1", "table2"] }),
+  ];
+  const page = analyze(report, ALL_CHECKS).pages[0];
+  assert.equal(page.clutter.rawVisualCount, 3);
+  assert.equal(page.clutter.overlaps.length, 0);
+});
+
+test("the busiest view decides page density, and the finding names its bookmark", () => {
+  const report = makeReport([busyTogglePage()]);
+  // "Everything" shows all six at once, so its view is the busiest.
+  report.bookmarks = [bookmark({ id: "b1", name: "Everything", shownVisuals: ["table0", "table1", "table2"] })];
+  const page = analyze(report, ALL_CHECKS).pages[0];
+  assert.equal(page.clutter.rawVisualCount, 6);
+  assert.equal(page.clutterView, "Everything");
+  const issue = page.issues.find((i) => i.category === "clutter");
+  assert.ok(issue, "expected a clutter finding");
+  assert.match(issue.detail, /when bookmark "Everything" is applied/);
+});
+
+test("a visual hidden when the page opens that no bookmark shows is listed as never shown", () => {
+  const report = makeReport([togglePage()]);
+  const result = analyze(report, ALL_CHECKS);
+  const notes = buildReviewNotes(result, result.pages);
+  assert.deepEqual(notes.neverShown, [{ pageName: "Page", visuals: ['Matrix "Sales table"'] }]);
 });

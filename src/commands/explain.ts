@@ -22,7 +22,7 @@ const RULE_DOCS: Record<string, { summary: string; wcag?: string }> = {
   },
   clutter: {
     summary:
-      "Estimates visual density per page. Very dense pages overwhelm working memory and make screen-reader navigation harder.",
+      "Estimates visual density per page. Very dense pages overwhelm working memory and make screen-reader navigation harder. When a page has bookmarks, density is worked out for each view (as the page opens and with each bookmark applied) and the busiest view is used, so visuals that take turns in one position are not counted together.",
   },
   pageTitles: {
     summary: "Every page needs a visible title so sighted users and screen readers can orient themselves.",

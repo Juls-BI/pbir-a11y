@@ -79,6 +79,8 @@ export interface PageReport {
   issues: Issue[];
   visuals: VisualReport[];
   clutter: ReturnType<typeof clutterIndex>;
+  /** Bookmark whose view gave the clutter result, or null for the page as it opens. */
+  clutterView?: string | null;
 }
 
 export interface AnalysisResult {
@@ -997,6 +999,60 @@ function bookmarkKeyMatches(key: string, v: ParsedVisual): boolean {
   return key === v.name || key === v.id;
 }
 
+/** Visibility helpers for one page, either as it opens (bookmark null) or with one bookmark applied. A visual the bookmark does not mention keeps its default visibility, and a visual inside a hidden group is hidden too. */
+function bookmarkVisibility(page: ParsedPage, b: ParsedBookmark | null) {
+  // A bookmark changes the visuals it stores. One saved for selected visuals only stores just those visuals (targetVisualNames does not list them all, so it is not used as the filter), and every visual it does not store keeps its current visibility.
+  const applies = (_v: ParsedVisual) => !!b;
+  const listedHidden = (v: ParsedVisual) =>
+    !!b && (isVisualGroup(v) ? b.hiddenGroups : b.hiddenVisuals).some((k) => bookmarkKeyMatches(k, v));
+  const listedShown = (v: ParsedVisual) =>
+    !!b && (isVisualGroup(v) ? b.shownGroups : b.shownVisuals).some((k) => bookmarkKeyMatches(k, v));
+  const ownHidden = (v: ParsedVisual): boolean => {
+    if (!applies(v)) return Boolean(v.isHiddenByDefault);
+    if (listedHidden(v)) return true;
+    if (listedShown(v)) return false;
+    return Boolean(v.isHiddenByDefault);
+  };
+  const byId = new Map(page.visuals.map((v) => [v.id, v] as const));
+  const hiddenHere = (v: ParsedVisual): boolean => {
+    const seen = new Set<string>();
+    let current: ParsedVisual | undefined = v;
+    while (current && !seen.has(current.id)) {
+      if (ownHidden(current)) return true;
+      seen.add(current.id);
+      current = current.parentGroupId ? byId.get(current.parentGroupId) : undefined;
+    }
+    return false;
+  };
+  return { applies, listedHidden, listedShown, hiddenHere };
+}
+
+/** One way a page can look: as it opens, or with one of its bookmarks applied. */
+export interface PageView {
+  /** Bookmark name, or null for the page as it opens. */
+  bookmarkName: string | null;
+  /** Visuals visible in this view. */
+  visible: ParsedVisual[];
+}
+
+/** The page as it opens, plus one view for each bookmark that opens this page. Used so density and overlaps only count visuals that are on screen at the same time. */
+export function getPageViews(page: ParsedPage, bookmarks: ParsedBookmark[] = []): PageView[] {
+  const asOpened = bookmarkVisibility(page, null);
+  const views: PageView[] = [{ bookmarkName: null, visible: page.visuals.filter((v) => !asOpened.hiddenHere(v)) }];
+  for (const b of bookmarks) {
+    if (b.pageId !== page.id && b.pageId !== page.name) continue;
+    const { hiddenHere } = bookmarkVisibility(page, b);
+    views.push({ bookmarkName: b.name, visible: page.visuals.filter((v) => !hiddenHere(v)) });
+  }
+  return views;
+}
+
+/** Visuals hidden when the page opens that no bookmark on the page ever shows. They may be leftovers. */
+export function getNeverShownVisuals(page: ParsedPage, bookmarks: ParsedBookmark[] = []): ParsedVisual[] {
+  const shownSomewhere = new Set(getPageViews(page, bookmarks).flatMap((view) => view.visible.map((v) => v.id)));
+  return page.visuals.filter((v) => !isVisualGroup(v) && !shownSomewhere.has(v.id));
+}
+
 /** Lists each bookmark with its page, the visuals it shows and hides, and any visuals that overlap while it is applied. Advisory: never a finding, never scored. */
 export function getBookmarkNotes(report: ParsedReport): BookmarkNote[] {
   const bookmarks: ParsedBookmark[] = report.bookmarks ?? [];
@@ -1027,30 +1083,7 @@ export function getBookmarkNotes(report: ParsedReport): BookmarkNote[] {
       continue;
     }
 
-    const applies = (v: ParsedVisual) => b.targetVisuals.length === 0 || b.targetVisuals.some((k) => bookmarkKeyMatches(k, v));
-    const listedHidden = (v: ParsedVisual) =>
-      (isVisualGroup(v) ? b.hiddenGroups : b.hiddenVisuals).some((k) => bookmarkKeyMatches(k, v));
-    const listedShown = (v: ParsedVisual) =>
-      (isVisualGroup(v) ? b.shownGroups : b.shownVisuals).some((k) => bookmarkKeyMatches(k, v));
-    // Visibility while this bookmark is applied. A visual the bookmark does not mention keeps its default visibility.
-    const ownHidden = (v: ParsedVisual): boolean => {
-      if (!applies(v)) return Boolean(v.isHiddenByDefault);
-      if (listedHidden(v)) return true;
-      if (listedShown(v)) return false;
-      return Boolean(v.isHiddenByDefault);
-    };
-    // A visual inside a hidden group is hidden too, however its own setting reads.
-    const byId = new Map(page.visuals.map((v) => [v.id, v] as const));
-    const hiddenHere = (v: ParsedVisual): boolean => {
-      const seen = new Set<string>();
-      let current: ParsedVisual | undefined = v;
-      while (current && !seen.has(current.id)) {
-        if (ownHidden(current)) return true;
-        seen.add(current.id);
-        current = current.parentGroupId ? byId.get(current.parentGroupId) : undefined;
-      }
-      return false;
-    };
+    const { applies, listedHidden, hiddenHere } = bookmarkVisibility(page, b);
     // A visual "switches" when it is hidden by default or hidden by another bookmark on the same page.
     const otherBookmarksHide = (v: ParsedVisual) =>
       bookmarks.some(
@@ -1398,14 +1431,34 @@ export function analyze(report: ParsedReport, selection: CheckSelection = ALL_CH
       if (NON_DATA_EXACT.has(t)) return false;
       return !NON_DATA_PATTERNS.some((p) => t.includes(p));
     };
-    const dataVisuals = p.visuals.filter(isDataVisual);
-    const clutter = clutterIndex(
-      p.width,
-      p.height,
-      // Absolute page positions, so a visual inside a group is counted and placed exactly as if
-      // it were not grouped.
-      dataVisuals.map((v) => ({ id: v.id, type: v.type, x: absX(v), y: absY(v), w: v.w, h: v.h }))
-    );
+    // Density is worked out for each view of the page: as it opens (without visuals hidden by default) and with each of its bookmarks applied. The page gets the busiest view, so visuals that take turns in one position are not counted together.
+    const scoreRank = { Low: 0, Medium: 1, High: 2 } as const;
+    let clutter: ReturnType<typeof clutterIndex> | null = null;
+    let clutterView: string | null = null;
+    const views = getPageViews(p, report.bookmarks ?? []);
+    for (const view of views) {
+      const candidate = clutterIndex(
+        p.width,
+        p.height,
+        // Absolute page positions, so a visual inside a group is counted and placed exactly as if it were not grouped.
+        view.visible.filter(isDataVisual).map((v) => ({ id: v.id, type: v.type, x: absX(v), y: absY(v), w: v.w, h: v.h }))
+      );
+      const busier =
+        !clutter ||
+        scoreRank[candidate.score] > scoreRank[clutter.score] ||
+        (scoreRank[candidate.score] === scoreRank[clutter.score] &&
+          (candidate.visualCount > clutter.visualCount ||
+            (candidate.visualCount === clutter.visualCount &&
+              (candidate.density > clutter.density ||
+                (candidate.density === clutter.density && candidate.overlaps.length > clutter.overlaps.length)))));
+      if (busier) {
+        clutter = candidate;
+        clutterView = view.bookmarkName;
+      }
+    }
+    if (!clutter) clutter = clutterIndex(p.width, p.height, []);
+    // Only named when the page has bookmarks, so pages without them read exactly as before.
+    const viewNote = views.length > 1 ? (clutterView ? ` when bookmark "${clutterView}" is applied` : " when the page opens") : "";
     const groupedNote = clutter.groupedCardCount > 0
       ? ` (grouped ${clutter.groupedCardCount + 1} adjacent card visuals into ${clutter.groupedCardCount > 0 ? "KPI strips" : "a strip"})`
       : "";
@@ -1420,7 +1473,7 @@ export function analyze(report: ParsedReport, selection: CheckSelection = ALL_CH
         category: "clutter",
         severity: "warn",
         title: `Page may be cluttered (density ${densityPct}%)`,
-        detail: `${clutter.visualCount} data visuals, density ${densityPct}%, ${clutter.overlaps.length} overlaps${groupedNote}. This is guidance, not an error  -  you may have a deliberate reason for a dense layout.`,
+        detail: `${clutter.visualCount} data visuals, density ${densityPct}%, ${clutter.overlaps.length} overlaps${groupedNote}${viewNote}. This is guidance, not an error  -  you may have a deliberate reason for a dense layout.`,
         why: "Dense, overlapping pages can overwhelm working memory and make screen-reader navigation harder, but this is judgement-based.",
         fix: "Consider splitting the page, adding whitespace, or moving secondary visuals to a tooltip / drill-through page.",
         pageId: p.id,
@@ -1431,14 +1484,14 @@ export function analyze(report: ParsedReport, selection: CheckSelection = ALL_CH
         category: "clutter",
         severity: "warn",
         title: `Moderate page density (${densityPct}%)`,
-        detail: `${clutter.visualCount} data visuals, density ${densityPct}%${groupedNote}. Guidance only  -  review whether the layout still feels comfortable.`,
+        detail: `${clutter.visualCount} data visuals, density ${densityPct}%${groupedNote}${viewNote}. Guidance only  -  review whether the layout still feels comfortable.`,
         why: "Approaching the comfortable density limit for a single page.",
         fix: "Consider whether any visuals could move to drill-through or tooltip pages.",
         pageId: p.id,
       });
     }
 
-    return { page: p, issues: pageIssues, visuals: visualReports, clutter };
+    return { page: p, issues: pageIssues, visuals: visualReports, clutter, clutterView };
   });
 
   // Summary

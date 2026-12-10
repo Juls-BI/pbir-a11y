@@ -171,6 +171,9 @@ After the findings, `check` prints review notes. They never change the score, th
 - **Tab order:** where the authored order does not follow the layout, which visuals overlap, and visuals with no tab order.
 - **Groups:** a reminder to hide decorative elements inside groups in the Tab order pane, and a list of groups still using a default name such as "Group 1".
 - **Bookmarks:** each bookmark with the page it opens, the visuals it shows and hides, and visuals that share one position (for example a chart and a table that take turns) or overlap while it is applied. Bookmarks that point to a page that is hidden or no longer in the report are listed too.
+- **Hidden visuals no bookmark shows:** visuals hidden when the page opens that no bookmark ever shows, so report users never see them. They may be leftovers.
+
+**Page density and bookmarks:** the clutter check works out density for each view of a page: as it opens (without visuals hidden by default) and with each of its bookmarks applied. The page gets the density of its busiest view, and the finding names that view, for example "when bookmark 'Trend' is applied". Visuals that take turns in one position are never counted together, and they do not count as overlapping.
 
 In `--json` output they are under `notes`. In the Word report they are in a "Review notes (not scored)" section.
 

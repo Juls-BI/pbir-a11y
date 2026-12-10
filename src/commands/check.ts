@@ -12,7 +12,7 @@ import {
 } from "../lib/rulesEngine";
 import { PBIRParseError } from "../lib/pbirParser";
 import { buildAccessibilityDocx } from "../lib/docxReport";
-import { bookmarkNoteLines, buildReviewNotes, DEFAULT_GROUP_NAME_TEXT, GROUPS_ADVISORY_TEXT, hasReviewNotes, type ReviewNotes } from "../lib/reviewNotes";
+import { bookmarkNoteLines, buildReviewNotes, DEFAULT_GROUP_NAME_TEXT, GROUPS_ADVISORY_TEXT, hasReviewNotes, NEVER_SHOWN_TEXT, type ReviewNotes } from "../lib/reviewNotes";
 
 interface CheckOptions {
   json?: boolean;
@@ -188,6 +188,13 @@ function printNotes(notes: ReviewNotes): void {
   if (notes.defaultGroupNames.length) {
     console.log(`Default group names (${notes.defaultGroupNames.length})`);
     for (const d of notes.defaultGroupNames) console.log(`  · ${d.pageName}: Group "${d.groupName}" ${DEFAULT_GROUP_NAME_TEXT}`);
+    console.log("");
+  }
+
+  if (notes.neverShown.length) {
+    console.log("Hidden visuals no bookmark shows");
+    console.log(`  ${NEVER_SHOWN_TEXT}`);
+    for (const n of notes.neverShown) console.log(`  · ${n.pageName}: ${n.visuals.join(", ")}`);
     console.log("");
   }
 

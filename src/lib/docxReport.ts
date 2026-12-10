@@ -18,7 +18,7 @@ import {
   ShadingType,
   BorderStyle,
 } from "docx";
-import { DEFAULT_GROUP_NAME_TEXT, GROUPS_ADVISORY_TEXT, hasReviewNotes, type ReviewNotes } from "./reviewNotes";
+import { DEFAULT_GROUP_NAME_TEXT, GROUPS_ADVISORY_TEXT, hasReviewNotes, NEVER_SHOWN_TEXT, type ReviewNotes } from "./reviewNotes";
 import { describeVisual, type AnalysisResult, type Category, type Issue, type PageReport, type Severity } from "./rulesEngine";
 
 // Human-readable labels for the internal category keys (camelCase, meant for
@@ -215,6 +215,12 @@ function reviewNotesSection(notes: ReviewNotes): (Paragraph | Table)[] {
   if (notes.defaultGroupNames.length) {
     out.push(new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun(`Default group names (${notes.defaultGroupNames.length})`)] }));
     for (const d of notes.defaultGroupNames) out.push(bullet(`${d.pageName}: Group "${d.groupName}" ${DEFAULT_GROUP_NAME_TEXT}`));
+  }
+
+  if (notes.neverShown.length) {
+    out.push(new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun("Hidden visuals no bookmark shows")] }));
+    out.push(new Paragraph({ children: [new TextRun(NEVER_SHOWN_TEXT)] }));
+    for (const n of notes.neverShown) out.push(labelled(n.pageName, n.visuals.join(", ")));
   }
 
   if (notes.bookmarks.length) {
