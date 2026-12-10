@@ -741,16 +741,32 @@ function buildRows(items: ParsedVisual[]): ParsedVisual[][] {
 // removed from row-clustering, then re-inserted immediately after their base.
 function buildExpectedOrder(items: ParsedVisual[]): ParsedVisual[] {
   const { overlaysByBase, overlayIds } = computeOverlays(items);
-  const base = items.filter((v) => !overlayIds.has(v.id));
-  const rows = buildRows(base);
-  const ordered: ParsedVisual[] = [];
-  for (const row of rows) {
-    for (const v of row) {
-      ordered.push(v);
-      const overlays = overlaysByBase.get(v.id);
-      if (overlays) ordered.push(...overlays);
+  // Overlays can point at each other (e.g. a chart and a table stacked at the same size for a bookmark toggle), which leaves none of them as a base and drops them from the order. Promote the top-left unreached visual to a base until every visual is reachable.
+  const rootIds = new Set(items.filter((v) => !overlayIds.has(v.id)).map((v) => v.id));
+  for (;;) {
+    const reached = new Set<string>();
+    const stack = [...rootIds];
+    while (stack.length) {
+      const id = stack.pop() as string;
+      if (reached.has(id)) continue;
+      reached.add(id);
+      for (const ov of overlaysByBase.get(id) ?? []) stack.push(ov.id);
     }
+    const unreached = items.filter((v) => !reached.has(v.id)).sort((a, b) => a.y - b.y || a.x - b.x);
+    if (unreached.length === 0) break;
+    rootIds.add(unreached[0].id);
   }
+  const rows = buildRows(items.filter((v) => rootIds.has(v.id)));
+  const ordered: ParsedVisual[] = [];
+  const placed = new Set<string>();
+  // Places a visual followed by its overlays, recursively, so an overlay that is itself a base for another overlay is not lost.
+  const place = (v: ParsedVisual): void => {
+    if (placed.has(v.id)) return;
+    placed.add(v.id);
+    ordered.push(v);
+    for (const ov of overlaysByBase.get(v.id) ?? []) place(ov);
+  };
+  for (const row of rows) for (const v of row) place(v);
   return ordered;
 }
 

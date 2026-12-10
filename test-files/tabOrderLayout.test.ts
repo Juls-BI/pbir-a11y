@@ -105,3 +105,21 @@ test("a decorative visual with a non-hidden tab order is still flagged even when
   assert.equal(found.length, 1);
   assert.equal(found[0].severity, "warn");
 });
+
+test("two visuals stacked at the same size (a bookmark toggle) are kept in the expected order instead of crashing the check", () => {
+  // A chart and a table stacked at almost the same position and size each cover 90%+ of the other, so each was picked as the other's overlay base, neither stayed a base, and both (plus the toggle button on top) fell out of the layout-inferred order. Reproduces the PracticeReportingV2 crash: "Cannot read properties of undefined (reading 'type')".
+  const toggleButton = makeVisual({ id: "toggleButton", type: "actionButton", tabOrderIndex: 40, x: 500, y: 110, width: 180, height: 40 });
+  const pageTitle = makeVisual({ id: "pageTitle", type: "textbox", tabOrderIndex: 30, x: 20, y: 10, width: 400, height: 40 });
+  const chart = makeVisual({ id: "chart", type: "clusteredColumnChart", tabOrderIndex: 20, x: 20, y: 100, width: 680, height: 480 });
+  const table = makeVisual({ id: "table", type: "pivotTable", tabOrderIndex: 10, x: 22, y: 98, width: 681, height: 482 });
+  const page = makePage("PageToggle", [toggleButton, pageTitle, chart, table]);
+
+  const result = analyzeReport([page]);
+  const found = tabOrderIssues("PageToggle", result).filter((i) => i.id.startsWith("PageToggle-tab-layout-mismatch"));
+
+  assert.equal(found.length, 1);
+  assert.match(found[0].detail, /^Position 1 is "Button \(no title, no fields\)" but the layout suggests "Text box \(no title, no fields\)"\.$/);
+  for (const name of ["Text box", "Clustered column chart", "Matrix", "Button"]) {
+    assert.ok(found[0].fix.includes(name), `suggested order should still include ${name}: ${found[0].fix}`);
+  }
+});
