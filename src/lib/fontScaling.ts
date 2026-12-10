@@ -1,4 +1,4 @@
-// Font scaling rule based on the Smart Frames blog (Apr 2026).
+// Font scaling rule based on the Data Tides blog (Apr 2026).
 // Baseline: 12pt minimum at 1280×720. Scales proportionally with canvas diagonal
 // so fonts remain legible on larger canvases (e.g. 1920×1080, 4K).
 

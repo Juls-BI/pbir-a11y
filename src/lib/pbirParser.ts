@@ -106,17 +106,9 @@ async function synthesiseLayoutFromSplitFiles(
         continue;
       }
       const pos = v.position ?? {};
-      // A visual-group container (a layout grouping of other visuals) has a
-      // `visualGroup` key instead of `visual`. It isn't a renderable chart -
-      // it still gets its own alt-text field in Desktop (Format pane →
-      // Properties), stored the same way any other visual container's is
-      // (`visualContainerObjects.general[0].properties.altText`, at the top
-      // level here since there's no nested `visual` object to hold it) - but
-      // it must be tagged with its own type rather than falling through to
-      // `v` and resolving to "unknown", which the rule engine can't
-      // distinguish from a genuine unrecognised visual.
-      const isGroup = !!v.visualGroup && !v.visual;
       const visual = v.visual ?? v;
+      // In PBIR a group container carries a visualGroup key instead of visual, and its children reference it through parentGroupName.
+      const groupJson = v.visualGroup ?? null;
       // Modern PBIR stores tab order at a few possible locations. Forward all
       // of them so the PBIX rule engine can recognise authored / hidden state.
       const tabOrder =
@@ -128,7 +120,7 @@ async function synthesiseLayoutFromSplitFiles(
         null;
       const single = {
         name: v.name ?? visual.name,
-        visualType: isGroup ? "visualGroup" : (visual.visualType ?? visual.type ?? "unknown"),
+        visualType: visual.visualType ?? visual.type ?? "unknown",
         objects: visual.objects ?? {},
         vcObjects: visual.vcObjects ?? visual.visualContainerObjects ?? {},
         projections: visual.projections ?? visual.query?.queryState ?? {},
@@ -137,16 +129,22 @@ async function synthesiseLayoutFromSplitFiles(
           : visual.prototypeQuery,
         tabOrder,
       };
+      // Normalise the group container into the shape the PBIX parser reads alt text from.
+      const groupConfig = groupJson
+        ? {
+            ...groupJson,
+            name: v.name ?? vf.name,
+            displayName: groupJson.displayName ?? v.name,
+            objects: groupJson.objects ?? {},
+            vcObjects:
+              groupJson.vcObjects ??
+              groupJson.visualContainerObjects ??
+              v.visualContainerObjects ??
+              {},
+          }
+        : null;
       visualContainers.push({
         id: v.name ?? vf.name,
-        // The name of the visual-group container this visual sits inside
-        // (Selection pane nesting), e.g. "groupA"  -  present on every real
-        // PBIR visual.json for a grouped child, absent for a top-level
-        // visual or a group container itself. Resolved to a real group id by
-        // extractPage's group-linking pass (see pbixParser.ts); left as the
-        // raw authored name here since this container's own id assignment
-        // (just above) hasn't happened yet for sibling containers.
-        parentGroupName: v.parentGroupName ?? null,
         x: Number(pos.x ?? 0),
         y: Number(pos.y ?? 0),
         z: Number(pos.z ?? 0),
@@ -154,9 +152,22 @@ async function synthesiseLayoutFromSplitFiles(
         height: Number(pos.height ?? 0),
         tabOrder,
         rawVisual: v,
-        // The PBIX parser expects `config` to be a JSON string OR object  -
+        parentGroupName: v.parentGroupName ?? null,
+        // The PBIX parser expects `config` to be a JSON string OR object  - 
         // expand() handles both. Pass an object directly for safety.
-        config: { name: single.name, singleVisual: single, rawVisual: v },
+        config: groupConfig
+          ? {
+              name: groupConfig.name,
+              singleVisualGroup: groupConfig,
+              parentGroupName: v.parentGroupName ?? null,
+              rawVisual: v,
+            }
+          : {
+              name: single.name,
+              singleVisual: single,
+              parentGroupName: v.parentGroupName ?? null,
+              rawVisual: v,
+            },
       });
     }
 
@@ -172,21 +183,76 @@ async function synthesiseLayoutFromSplitFiles(
 
   if (sections.length === 0) return null;
 
-  return {
-    config: themeCollection ? { themeCollection } : {},
-    sections,
-  };
+  const bookmarks = await readSplitFileBookmarks(zip);
+  const config: any = {};
+  if (themeCollection) config.themeCollection = themeCollection;
+  if (bookmarks.length > 0) config.bookmarks = bookmarks;
+
+  return { config, sections };
 }
 
-/**
- * Browser entry point  -  unchanged from the original tool. Accepts a .zip
- * File from a file-drop/input element, then delegates to parsePbirFromZip.
- */
+/** Reads definition/bookmarks into the same list shape a .pbix Layout config uses, so one reader handles both formats. bookmarks.json gives the order and any folders; bookmarks it does not list are added at the end. */
+async function readSplitFileBookmarks(zip: JSZip): Promise<any[]> {
+  const files = findAll(zip, /(^|\/)bookmarks\/[^/]+\.bookmark\.json$/i);
+  if (files.length === 0) return [];
+  const byName = new Map<string, any>();
+  for (const f of files) {
+    try {
+      const b = JSON.parse(decodeText(await f.async("uint8array")));
+      const name = String(b?.name ?? f.name.replace(/^.*\//, "").replace(/\.bookmark\.json$/i, ""));
+      byName.set(name, { ...b, name });
+    } catch {
+      /* skip unreadable bookmark */
+    }
+  }
+  const used = new Set<string>();
+  const take = (name: string): any | null => {
+    const b = byName.get(name);
+    if (!b || used.has(name)) return null;
+    used.add(name);
+    return b;
+  };
+  const ordered: any[] = [];
+  const meta = findOne(zip, "/bookmarks/bookmarks.json");
+  if (meta) {
+    try {
+      const m = JSON.parse(decodeText(await meta.async("uint8array")));
+      for (const item of m?.items ?? []) {
+        if (Array.isArray(item?.children)) {
+          const children = item.children
+            .map((c: any) => take(String(typeof c === "string" ? c : c?.name)))
+            .filter(Boolean);
+          ordered.push({ name: item.name, displayName: item.displayName ?? item.name, children });
+        } else {
+          const b = take(String(item?.name));
+          if (b) ordered.push(b);
+        }
+      }
+    } catch {
+      /* fall back to file order */
+    }
+  }
+  for (const name of byName.keys()) {
+    const b = take(name);
+    if (b) ordered.push(b);
+  }
+  return ordered;
+}
+
 export async function parsePbir(file: File): Promise<PBIRParseResult> {
   if (!file) throw new PBIRParseError("No file provided");
   if (!file.name.toLowerCase().endsWith(".zip")) {
     throw new PBIRParseError("PBIP / PBIR uploads must be a .zip of the project folder.");
   }
+  return parsePbirArchive(file);
+}
+
+/** Parse any ZIP-based archive that contains a PBIR/PBIP report definition.
+ *  Used as a fallback for modern .pbix files saved with the enhanced report
+ *  format (PBIR), which have no legacy Report/Layout entry. */
+export async function parsePbirArchive(file: File): Promise<PBIRParseResult> {
+  if (!file) throw new PBIRParseError("No file provided");
+
 
   let zip: JSZip;
   try {
@@ -198,13 +264,7 @@ export async function parsePbir(file: File): Promise<PBIRParseResult> {
   return parsePbirFromZip(zip, file.name, file.size);
 }
 
-/**
- * CLI / Node entry point  -  same logic as parsePbir, but takes an
- * already-populated JSZip instance instead of a browser File. This is what
- * lets the CLI read a PBIP project folder straight off disk: the folder
- * loader (see src/io/loadFromFolder.ts) builds a JSZip in memory that
- * mirrors the directory tree, then hands it here unchanged.
- */
+/** Same as parsePbirArchive, but takes an already-loaded JSZip. The CLI builds one in memory from a PBIP folder on disk and calls this directly. `includeHidden` keeps pages hidden in view mode (CLI only option; the website always skips them). */
 export async function parsePbirFromZip(
   zip: JSZip,
   sourceName: string,

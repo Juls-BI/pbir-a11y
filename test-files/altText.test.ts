@@ -14,12 +14,12 @@ test("a visual group with no alt text is flagged for missing alt text", async ()
   assert.equal(groupIssues[0].severity, "fail");
 });
 
-test("a group's missing-alt-text fix message asks for an item count with no literal number and no measure suggestion", async () => {
+test("a group's missing-alt-text fix message says group alt text cannot use conditional formatting", async () => {
   const issues = await altTextIssuesById();
   const issue = (issues.get("groupA") ?? [])[0];
   assert.ok(issue, "expected a missing-alt-text issue for groupA");
-  assert.match(issue.fix, /how many items/i);
-  assert.doesNotMatch(issue.fix, /\d/);
+  assert.match(issue.fix, /describe what the group contains/i);
+  assert.match(issue.fix, /cannot use conditional formatting/i);
   assert.doesNotMatch(issue.fix, /measure/i);
 });
 

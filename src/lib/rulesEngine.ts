@@ -1,7 +1,7 @@
 // Modular accessibility rules engine.
 // Input: ParsedReport from pbixParser. Output: AnalysisResult.
 
-import type { ParsedReport, ParsedVisual, ParsedPage } from "./pbixParser";
+import type { ParsedReport, ParsedVisual, ParsedPage, ParsedBookmark } from "./pbixParser";
 import { evaluateContrast } from "./contrastUtils";
 import { findCollisions } from "./colourblindUtils";
 import { evaluateFontSize, minFontPt } from "./fontScaling";
@@ -92,6 +92,8 @@ export interface AnalysisResult {
   /** When true, the Results page surfaces the advisory Custom Visuals Warning card. */
   runCustomVisualsCheck?: boolean;
   pages: PageReport[];
+  /** Bookmarks read from the report, passed through for the non-scored bookmark notes. */
+  bookmarks?: ParsedBookmark[];
   summary: {
     pageCount: number;
     visualCount: number;
@@ -176,9 +178,12 @@ export function friendlyType(t: string): string {
 // it isn't visible to authors in Power BI Desktop and adds noise.
 export function describeVisual(v: ParsedVisual): string {
   const type = friendlyType(v.type);
-  const title = (v.titleText || v.groupDisplayName)?.trim();
+  if (isVisualGroup(v)) {
+    const groupName = v.groupDisplayName?.trim();
+    return groupName ? `Visual group "${groupName}"` : "Visual group (unnamed)";
+  }
+  const title = v.titleText?.trim();
   if (title && title.length > 0) return `${type} "${title}"`;
-  if ((v.type ?? "").toLowerCase().trim() === "visualgroup") return `${type} (unnamed)`;
   const fields = (v.fields ?? []).slice(0, 3);
   if (fields.length > 0) {
     const more = (v.fields?.length ?? 0) > fields.length ? ` +${(v.fields!.length - fields.length)} more` : "";
@@ -187,44 +192,24 @@ export function describeVisual(v: ParsedVisual): string {
   return `${type} (no title, no fields)`;
 }
 
+/** True when the visual is a group container (Power BI Selection pane group) rather than a real visual. */
+export function isVisualGroup(v: ParsedVisual): boolean {
+  return (v.type ?? "").toLowerCase().trim() === "visualgroup";
+}
+
+/** Default group names Power BI assigns automatically, which carry no meaning for screen reader users. */
+const DEFAULT_GROUP_NAME = /^group\s*\d*$/i;
+
 // Type-pattern helpers used by the rules below.
 function typeIs(v: ParsedVisual, ...patterns: string[]): boolean {
   const t = (v.type ?? "").toLowerCase().trim();
   return patterns.some((p) => t.includes(p));
 }
 
-// A visual-group container (a layout grouping of other visuals, no data of
-// its own). Power BI Desktop DOES offer it a static alt-text field (Format
-// pane → Properties) - screen reader focus lands on the group before its
-// contents, so it still needs one - but it takes no chart-style title, so
-// it's out of scope for the title rule below - distinct from "pure
-// decoration", which is about shapes/images that happen to carry no content.
-function isVisualGroup(v: ParsedVisual): boolean {
-  return (v.type ?? "").toLowerCase().trim() === "visualgroup";
-}
-
-// Visual types that carry no data of their own and shouldn't be counted as a
-// "data visualisation" for clutter, or (for the shape/textbox/image subset)
-// serve as an overlay "base" for tab-order layout inference. A visual-group
-// container's own box fully contains its children's boxes by construction,
-// so counting it here would double-count every visual inside it and produce
-// phantom overlaps - it must never be treated as a data visual.
-const NON_DATA_PATTERNS = ["shape", "textbox", "image", "button", "navigator", "slicer"];
-const NON_DATA_EXACT = new Set(["text", "label", "header", "background", "visualgroup"]);
-
-function isDataVisual(v: ParsedVisual): boolean {
-  const t = (v.type ?? "").toLowerCase().trim();
-  if (!t || t === "unknown") return false;
-  if (NON_DATA_EXACT.has(t)) return false;
-  return !NON_DATA_PATTERNS.some((p) => t.includes(p));
-}
-
 // "Pure decoration" = a shape/textbox/image visual with no text inside it.
 // These are visual scaffolding (dividers, background panels, decorative
 // images) and don't need alt text. As soon as a shape carries text, screen
-// reader users need an alt-text equivalent. Visual groups are never pure
-// decoration - see isVisualGroup above - they get their own alt-text checks
-// via altTextRule below, same as any other visual.
+// reader users need an alt-text equivalent.
 function isPureDecoration(v: ParsedVisual): boolean {
   const t = (v.type ?? "").toLowerCase().trim();
   if (!t) return true;
@@ -240,41 +225,39 @@ function isPureDecoration(v: ParsedVisual): boolean {
 // DO need a visible title so users  -  and screen-reader users  -  know what
 // the control filters or the chart shows.
 function skipTitleCheck(v: ParsedVisual): boolean {
-  return isVisualGroup(v)
-    || typeIs(v, "shape", "textbox", "image", "button", "navigator")
+  return typeIs(v, "shape", "textbox", "image", "button", "navigator")
     || ["text", "label", "header", "background"].includes((v.type ?? "").toLowerCase().trim());
 }
 
 // ---- Per-visual rules ----
 
-// Group alt text can only ever be a static string in Power BI - unlike a
-// chart, there's no field/measure binding available for it - so the fix
-// text must not suggest one. Steer authors toward describing the group and
-// roughly how many items it holds, without a literal count: an exact number
-// goes stale the moment a visual is added to or removed from the group.
-const GROUP_ALT_FIX = {
-  missing: "In Power BI, select the group → Format pane → Properties → Alt text. Describe what the group represents and roughly how many items it holds - skip an exact count, since that can go stale as visuals are added or removed.",
-  tooShort: "Describe what the group represents and roughly how many items it holds, in a full sentence - skip an exact count, since that can go stale.",
-  placeholder: "Replace with a description of what the group represents and roughly how many items it holds - skip an exact count, since that can go stale.",
-};
-
-function altTextRule(v: ParsedVisual): Issue | null {
+function altTextRule(v: ParsedVisual, groupNameById?: Map<string, string | null>): Issue | null {
   // Only skip pure decoration (empty shapes, textboxes, images). Buttons,
-  // navigators, slicers, shapes-containing-text, and visual groups DO need
-  // alt text so screen reader users get an equivalent of what sighted users
-  // see (for a group, that a group exists at all and roughly what it holds).
-  if (isPureDecoration(v)) return null;
+  // navigators, slicers and shapes-containing-text DO need alt text so screen
+  // reader users get an equivalent of what sighted users see.
+  // A group container is never treated as pure decoration: keyboard focus lands on the group before its contents, so it needs its own alt text.
   const isGroup = isVisualGroup(v);
+  if (!isGroup && isPureDecoration(v)) return null;
+
+  // Elements inside a group are still checked individually. The group name is added to the detail text only, so issue ids never change.
+  let insideGroup = "";
+  if (v.parentGroupId) {
+    const parentName = groupNameById?.get(v.parentGroupId)?.trim();
+    insideGroup = parentName ? ` (inside group "${parentName}")` : " (inside a group)";
+  }
+
   if (!v.altText) {
     return {
       id: `${v.id}-alt-missing`,
       category: "altText",
       severity: "fail",
-      title: "Missing alt text",
-      detail: `${describeVisual(v)} has no alt text.`,
-      why: "Screen reader users rely on alt text to understand non-text visuals.",
+      title: isGroup ? "Missing group alt text" : "Missing alt text",
+      detail: `${describeVisual(v)} has no alt text.${insideGroup}`,
+      why: isGroup
+        ? "Keyboard and screen reader users reach the group before the visuals inside it, so the group needs alt text that says what the group is."
+        : "Screen reader users rely on alt text to understand non-text visuals.",
       fix: isGroup
-        ? GROUP_ALT_FIX.missing
+        ? "In Power BI, select the group in the Selection pane → Format pane → Properties → Alt text. Describe what the group contains, keeping it general because group alt text cannot use conditional formatting."
         : "In Power BI, select the visual → Format pane → General → Alt text. Describe what the visual shows and the key insight.",
       visualId: v.id,
     };
@@ -285,24 +268,29 @@ function altTextRule(v: ParsedVisual): Issue | null {
       id: `${v.id}-alt-empty`,
       category: "altText",
       severity: "fail",
-      title: "Empty alt text",
-      detail: `${describeVisual(v)} has alt text that is too short (${v.altText.length} chars).`,
+      title: isGroup ? "Empty group alt text" : "Empty alt text",
+      detail: `${describeVisual(v)} has alt text that is too short (${v.altText.length} chars).${insideGroup}`,
       why: "Screen readers will announce nothing useful for very short alt text.",
       fix: isGroup
-        ? GROUP_ALT_FIX.tooShort
+        ? "Write a short phrase naming what the group contains, for example \"Revenue summary: donut chart and total card\"."
         : "Write a descriptive sentence covering both the chart type and the insight it conveys.",
       visualId: v.id,
     };
   }
-  if (PLACEHOLDER_ALT.some((p) => t === p || t.startsWith(p))) {
+  const isPlaceholder =
+    PLACEHOLDER_ALT.some((p) => t === p || t.startsWith(p)) ||
+    (isGroup && DEFAULT_GROUP_NAME.test(t));
+  if (isPlaceholder) {
     return {
       id: `${v.id}-alt-placeholder`,
       category: "altText",
       severity: "fail",
-      title: "Placeholder alt text",
-      detail: `${describeVisual(v)} uses placeholder alt text: "${v.altText}"`,
+      title: isGroup ? "Placeholder group alt text" : "Placeholder alt text",
+      detail: `${describeVisual(v)} uses placeholder alt text: "${v.altText}"${insideGroup}`,
       why: "Placeholder text gives users nothing meaningful and signals the field was skipped.",
-      fix: isGroup ? GROUP_ALT_FIX.placeholder : "Replace with a concrete description of the data and trend shown.",
+      fix: isGroup
+        ? "Replace it with a short phrase naming what the group contains, so users know what they are about to move through."
+        : "Replace with a concrete description of the data and trend shown.",
       visualId: v.id,
     };
   }
@@ -363,49 +351,6 @@ function visualTitleRule(v: ParsedVisual): Issue | null {
       detail: `${describeVisual(v)} has no title text. Slicers and cards don't auto-generate one, so nothing is shown.`,
       why: "Without a written title, sighted users have no label and screen readers announce nothing for the visual.",
       fix: "Format pane → Title → toggle On and type a short, specific title (for slicers, name the field being filtered).",
-      visualId: v.id,
-    };
-  }
-  return null;
-}
-
-// Power BI's "Group" action names a new group "Group", then "Group 1",
-// "Group 2", ... An unnamed or default-named group is an authoring-hygiene
-// concern (it's the Selection pane, an author-only surface, that this makes
-// harder to navigate) rather than something a report *viewer*'s screen
-// reader experience depends on - that's covered by the group's own alt text
-// (see altTextRule/isPureDecoration above). Advisory-only: "info" severity,
-// excluded from the score and from --fail-on, same as customVisuals.
-// DEFAULT_GROUP_NAME only matches English default names (e.g. misses
-// "Grupo 1") - known gap, tracked as a follow-up idea rather than fixed
-// here. Scoped to visualGroup only; skipTitleCheck already keeps this out
-// of visualTitleRule's path so the two never double-report the same visual.
-const DEFAULT_GROUP_NAME = /^group\s*\d*$/i;
-
-function visualGroupNameRule(v: ParsedVisual): Issue | null {
-  if (!isVisualGroup(v)) return null;
-  const name = v.groupDisplayName?.trim();
-  if (!name) {
-    return {
-      id: `${v.id}-group-name-missing`,
-      category: "visualTitles",
-      severity: "info",
-      title: "Group has no name",
-      detail: `${describeVisual(v)} has no display name.`,
-      why: "An unnamed group is harder for whoever maintains this report next to identify in the Selection pane - an authoring hygiene note, not something a report viewer's screen reader experience depends on.",
-      fix: "Selection pane → double-click the group → give it a short, specific name describing its contents.",
-      visualId: v.id,
-    };
-  }
-  if (DEFAULT_GROUP_NAME.test(name)) {
-    return {
-      id: `${v.id}-group-name-default`,
-      category: "visualTitles",
-      severity: "info",
-      title: "Group uses default name",
-      detail: `${describeVisual(v)} still has Power BI's default group name.`,
-      why: `A name like "${name}" tells the next person editing this report nothing about what the group contains - an authoring hygiene note, same as the missing-name case.`,
-      fix: 'Selection pane → double-click the group → rename it to describe its contents (e.g. "Regional KPIs").',
       visualId: v.id,
     };
   }
@@ -601,6 +546,39 @@ export interface TabOrderEligibility {
   hidden: ParsedVisual[];
 }
 
+export interface TabOrderDebugVisual {
+  id: string;
+  label: string;
+  tabOrderIndex: number;
+  x: number;
+  y: number;
+  height: number;
+  rowIndex: number;
+}
+
+export interface TabOrderDebugRow {
+  rowIndex: number;
+  yStart: number;
+  yEnd: number;
+  visualIds: string[];
+}
+
+export interface TabOrderFlaggedPair {
+  before: TabOrderDebugVisual;
+  after: TabOrderDebugVisual;
+}
+
+export interface TabOrderReadingOrderDebug {
+  rowTol: number;
+  medianHeight: number;
+  heights: number[];
+  rows: TabOrderDebugRow[];
+  authored: TabOrderDebugVisual[];
+  expectedSeq: TabOrderDebugVisual[];
+  actualSeq: TabOrderDebugVisual[];
+  flaggedPairs: TabOrderFlaggedPair[];
+}
+
 export function getTabOrderEligibleVisuals(p: ParsedPage): TabOrderEligibility {
   const hidden = p.visuals.filter((v) => v.isHiddenFromTabOrder);
   const visible = p.visuals.filter((v) => !v.isHiddenFromTabOrder);
@@ -618,298 +596,614 @@ function visualHeight(v: ParsedVisual): number {
   return Number.isFinite(legacyHeight) && legacyHeight > 0 ? legacyHeight : 0;
 }
 
-function visualWidth(v: ParsedVisual): number {
-  const width = Number(v.width);
-  if (Number.isFinite(width) && width > 0) return width;
-  const legacyWidth = Number(v.w);
-  return Number.isFinite(legacyWidth) && legacyWidth > 0 ? legacyWidth : 0;
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const mid = Math.floor(values.length / 2);
+  if (values.length % 2 === 1) return values[mid];
+  return (values[mid - 1] + values[mid]) / 2;
 }
 
-function visualArea(v: ParsedVisual): number {
-  return visualWidth(v) * visualHeight(v);
-}
-
-function intersectArea(a: ParsedVisual, b: ParsedVisual): number {
-  const x1 = Math.max(a.x, b.x);
-  const y1 = Math.max(a.y, b.y);
-  const x2 = Math.min(a.x + visualWidth(a), b.x + visualWidth(b));
-  const y2 = Math.min(a.y + visualHeight(a), b.y + visualHeight(b));
-  if (x2 <= x1 || y2 <= y1) return 0;
-  return (x2 - x1) * (y2 - y1);
-}
-
-// Groups the visuals sharing a sibling level: the page's top-level visuals
-// (key null  -  a group container itself appears here, as the single stop it
-// represents at this level), plus one entry per group id for that group's
-// direct children. Because parentGroupId already points straight at the
-// immediate parent (see resolveAbsolutePositions/pbixParser.ts), a simple
-// group-by is enough to get every nesting level at once - a nested group's
-// children are keyed by that nested group's own id, which is a different
-// bucket from its parent's, with no separate recursion needed.
-function siblingLevels<T>(items: T[], keyOf: (item: T) => string | null): Map<string | null, T[]> {
-  const levels = new Map<string | null, T[]>();
-  for (const item of items) {
-    const key = keyOf(item) ?? null;
-    const list = levels.get(key) ?? [];
-    list.push(item);
-    levels.set(key, list);
-  }
-  return levels;
-}
-
-// Only a real data visual, a slicer, or a button can be the "base" an
-// overlaid visual sits on top of - a shape, image or text box never counts,
-// so a full-bleed background rectangle can't swallow every other visual on
-// the page into one giant "overlay group".
-function canBeOverlayBase(v: ParsedVisual): boolean {
-  return isDataVisual(v) || typeIs(v, "slicer", "button");
-}
-
-// A visual counts as an "overlay" of another when at least 90% of its own
-// area sits inside that other visual's box. When a visual qualifies as an
-// overlay of more than one eligible base, it's attached to the smallest one
-// (the most specific container it sits on top of).
-function computeOverlays(items: ParsedVisual[]): { overlaysByBase: Map<string, ParsedVisual[]>; overlayIds: Set<string> } {
-  const overlaysByBase = new Map<string, ParsedVisual[]>();
-  const overlayIds = new Set<string>();
-  for (const v of items) {
-    const vArea = visualArea(v);
-    if (vArea <= 0) continue;
-    let bestBase: ParsedVisual | null = null;
-    let bestBaseArea = Number.POSITIVE_INFINITY;
-    for (const base of items) {
-      if (base.id === v.id || !canBeOverlayBase(base)) continue;
-      const baseArea = visualArea(base);
-      if (baseArea <= 0) continue;
-      const overlapRatio = intersectArea(v, base) / vArea;
-      if (overlapRatio >= 0.9 && baseArea < bestBaseArea) {
-        bestBase = base;
-        bestBaseArea = baseArea;
-      }
-    }
-    if (bestBase) {
-      overlayIds.add(v.id);
-      const list = overlaysByBase.get(bestBase.id) ?? [];
-      list.push(v);
-      overlaysByBase.set(bestBase.id, list);
-    }
-  }
-  // Multiple overlays on the same base: top-to-bottom, then left-to-right.
-  for (const list of overlaysByBase.values()) {
-    list.sort((a, b) => a.y - b.y || a.x - b.x);
-  }
-  return { overlaysByBase, overlayIds };
-}
-
-// Groups non-overlay visuals into rows for the "expected" reading order.
-// Walk top to bottom; each unassigned visual starts a new row as that row's
-// anchor, and another visual joins ONLY if its vertical overlap with the
-// anchor is at least 50% of the shorter of the two heights - comparison is
-// always against the row's anchor, never chained transitively through
-// other row members, so a tall visual can't drag in a short one two rows
-// down via an intermediate.
-function buildRows(items: ParsedVisual[]): ParsedVisual[][] {
-  const remaining = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
-  const used = new Set<string>();
-  const rows: ParsedVisual[][] = [];
-  for (const anchor of remaining) {
-    if (used.has(anchor.id)) continue;
-    const anchorHeight = visualHeight(anchor);
-    const row = [anchor];
-    used.add(anchor.id);
-    for (const other of remaining) {
-      if (used.has(other.id)) continue;
-      const otherHeight = visualHeight(other);
-      const shorter = Math.min(anchorHeight, otherHeight);
-      if (shorter <= 0) continue;
-      const overlap = Math.max(0, Math.min(anchor.y + anchorHeight, other.y + otherHeight) - Math.max(anchor.y, other.y));
-      if (overlap / shorter >= 0.5) {
-        row.push(other);
-        used.add(other.id);
-      }
-    }
-    row.sort((a, b) => a.x - b.x || a.y - b.y);
-    rows.push(row);
-  }
-  // `remaining` is already y-ordered and each row's anchor is the first
-  // unused visual encountered in that order, so rows are already in top-to-
-  // bottom order by anchor - no re-sort needed.
-  return rows;
-}
-
-// Builds the layout-inferred reading order for one sibling level: overlays
-// removed from row-clustering, then re-inserted immediately after their base.
-function buildExpectedOrder(items: ParsedVisual[]): ParsedVisual[] {
-  const { overlaysByBase, overlayIds } = computeOverlays(items);
-  // Overlays can point at each other (e.g. a chart and a table stacked at the same size for a bookmark toggle), which leaves none of them as a base and drops them from the order. Promote the top-left unreached visual to a base until every visual is reachable.
-  const rootIds = new Set(items.filter((v) => !overlayIds.has(v.id)).map((v) => v.id));
-  for (;;) {
-    const reached = new Set<string>();
-    const stack = [...rootIds];
-    while (stack.length) {
-      const id = stack.pop() as string;
-      if (reached.has(id)) continue;
-      reached.add(id);
-      for (const ov of overlaysByBase.get(id) ?? []) stack.push(ov.id);
-    }
-    const unreached = items.filter((v) => !reached.has(v.id)).sort((a, b) => a.y - b.y || a.x - b.x);
-    if (unreached.length === 0) break;
-    rootIds.add(unreached[0].id);
-  }
-  const rows = buildRows(items.filter((v) => rootIds.has(v.id)));
-  const ordered: ParsedVisual[] = [];
-  const placed = new Set<string>();
-  // Places a visual followed by its overlays, recursively, so an overlay that is itself a base for another overlay is not lost.
-  const place = (v: ParsedVisual): void => {
-    if (placed.has(v.id)) return;
-    placed.add(v.id);
-    ordered.push(v);
-    for (const ov of overlaysByBase.get(v.id) ?? []) place(ov);
+function summariseTabOrderVisual(
+  entry: { v: ParsedVisual; t: number },
+  rowOf: Map<string, number>,
+): TabOrderDebugVisual {
+  return {
+    id: entry.v.id,
+    label: describeVisual(entry.v),
+    tabOrderIndex: entry.t,
+    x: entry.v.x,
+    y: entry.v.y,
+    height: visualHeight(entry.v),
+    rowIndex: rowOf.get(entry.v.id) ?? 0,
   };
-  for (const row of rows) for (const v of row) place(v);
-  return ordered;
 }
 
-// The authored reading order for one sibling level. Sorts by tabOrderRank
-// ASCENDING (1 = first) - NOT by tabOrderIndex/`.t`, and NOT descending.
-//
-// tabOrderIndex is ambiguous: normalisePowerBiLayoutTabOrder (pbixParser.ts)
-// rewrites it into a 1..N rank (ascending, 1 = first) for pages whose raw
-// values are all unique, non-negative multiples of 1000, but leaves it as
-// the untouched raw value (descending, largest = first) otherwise - the same
-// field means two different, opposite-direction things depending on which
-// case applies, and nothing here can tell which one it's looking at from the
-// number alone. tabOrderRank (see its doc comment on ParsedVisual, and
-// assignTabOrderRanks in pbixParser.ts) exists specifically to remove that
-// ambiguity: it's always "ascending, 1 = first", computed once per page from
-// the pristine raw value before normalisePowerBiLayoutTabOrder runs - so the
-// exact same comparison (ascending by tabOrderRank) is correct for both the
-// small-plain-numbers case (e.g. 25/20/15/10/5/0) and the multiples-of-1000
-// case (e.g. 2000/1000/0), with no special-casing for magnitude.
-function buildAuthoredOrder(entries: { v: ParsedVisual; t: number }[]): ParsedVisual[] {
-  return [...entries]
-    .sort((a, b) => (a.v.tabOrderRank ?? Number.POSITIVE_INFINITY) - (b.v.tabOrderRank ?? Number.POSITIVE_INFINITY))
-    .map((e) => e.v);
-}
+function clusterTabOrderRows(
+  authored: { v: ParsedVisual; t: number }[],
+  rowTol: number,
+): { rows: TabOrderDebugRow[]; rowOf: Map<string, number> } {
+  const yValues = [...new Set(authored.map((entry) => entry.v.y).filter((value) => Number.isFinite(value)))]
+    .sort((a, b) => a - b);
+  const bands: Array<{ yStart: number; yEnd: number; total: number; count: number }> = [];
 
-function sameVisualOrder(a: ParsedVisual[], b: ParsedVisual[]): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((v, i) => v.id === b[i]?.id);
-}
-
-const MAX_SUGGESTED_ORDER_ITEMS = 12;
-
-function formatSuggestedOrder(order: ParsedVisual[]): string {
-  const shown = order.slice(0, MAX_SUGGESTED_ORDER_ITEMS);
-  const list = shown.map((v, i) => `${i + 1}. ${describeVisual(v)}`).join(", ");
-  const remaining = order.length - shown.length;
-  return remaining > 0 ? `${list}, and ${remaining} more` : list;
-}
-
-/** Per-sibling-level breakdown behind the "tab order may not follow the
- *  layout" finding below - exposed for a future `explain`/debug CLI command,
- *  not currently used elsewhere in this codebase. Superseded the old
- *  page-wide getTabOrderReadingOrderDebug/clusterTabOrderRows, which had no
- *  group scoping and sorted authored order ascending (the wrong direction -
- *  see buildAuthoredOrder above) and were both unused (grep-confirmed) - removed
- *  rather than kept, since this replaces them fully. */
-export interface TabOrderLevelDebug {
-  /** null = the page's top-level visuals; otherwise the id of the group
-   *  container whose direct children this level covers. */
-  groupId: string | null;
-  groupLabel: string | null;
-  // tabOrderRank is the field the ordering above is actually computed from
-  // (ascending, 1 = first - see buildAuthoredOrder); tabOrderIndex is
-  // included alongside only as the raw/normalised value a person might
-  // recognise from the Selection pane or a JSON dump, and must NOT be used
-  // to re-derive order (see its doc comment on ParsedVisual).
-  authoredOrder: { id: string; label: string; tabOrderIndex: number; tabOrderRank: number }[];
-  expectedOrder: { id: string; label: string; tabOrderIndex: number; tabOrderRank: number }[];
-  overlays: { visualId: string; label: string; baseId: string }[];
-  rows: string[][];
-  matchesLayout: boolean;
-}
-
-export function getTabOrderLayoutDebug(p: ParsedPage): TabOrderLevelDebug[] {
-  const { authored } = getTabOrderEligibleVisuals(p);
-  const levels = siblingLevels(authored, (e) => e.v.parentGroupId ?? null);
-  const out: TabOrderLevelDebug[] = [];
-  for (const [groupId, entries] of levels) {
-    if (entries.length < 2) continue;
-    const items = entries.map((e) => e.v);
-    const { overlaysByBase, overlayIds } = computeOverlays(items);
-    const rows = buildRows(items.filter((v) => !overlayIds.has(v.id)));
-    const authoredOrder = buildAuthoredOrder(entries);
-    const expectedOrder = buildExpectedOrder(items);
-    const groupVisual = groupId ? p.visuals.find((v) => v.id === groupId) ?? null : null;
-    const overlays: TabOrderLevelDebug["overlays"] = [];
-    for (const [baseId, list] of overlaysByBase) {
-      for (const ov of list) overlays.push({ visualId: ov.id, label: describeVisual(ov), baseId });
+  for (const y of yValues) {
+    const last = bands[bands.length - 1];
+    if (!last) {
+      bands.push({ yStart: y, yEnd: y, total: y, count: 1 });
+      continue;
     }
-    out.push({
-      groupId,
-      groupLabel: groupVisual ? describeVisual(groupVisual) : null,
-      authoredOrder: authoredOrder.map((v) => ({ id: v.id, label: describeVisual(v), tabOrderIndex: v.tabOrderIndex as number, tabOrderRank: v.tabOrderRank as number })),
-      expectedOrder: expectedOrder.map((v) => ({ id: v.id, label: describeVisual(v), tabOrderIndex: v.tabOrderIndex as number, tabOrderRank: v.tabOrderRank as number })),
-      overlays,
-      rows: rows.map((row) => row.map((v) => v.id)),
-      matchesLayout: sameVisualOrder(authoredOrder, expectedOrder),
+    const centre = last.total / last.count;
+    if (Math.abs(y - centre) <= rowTol) {
+      last.yStart = Math.min(last.yStart, y);
+      last.yEnd = Math.max(last.yEnd, y);
+      last.total += y;
+      last.count += 1;
+    } else {
+      bands.push({ yStart: y, yEnd: y, total: y, count: 1 });
+    }
+  }
+
+  const rows = bands.map<TabOrderDebugRow>((band, index) => ({
+    rowIndex: index + 1,
+    yStart: band.yStart,
+    yEnd: band.yEnd,
+    visualIds: [],
+  }));
+  const rowOf = new Map<string, number>();
+
+  for (const entry of authored) {
+    let nearestRow = rows[0]?.rowIndex ?? 1;
+    let nearestDistance = Number.POSITIVE_INFINITY;
+    rows.forEach((row) => {
+      const centre = (row.yStart + row.yEnd) / 2;
+      const distance = Math.abs(entry.v.y - centre);
+      if (distance < nearestDistance) {
+        nearestDistance = distance;
+        nearestRow = row.rowIndex;
+      }
+    });
+    rowOf.set(entry.v.id, nearestRow);
+    rows[nearestRow - 1]?.visualIds.push(entry.v.id);
+  }
+
+  for (const row of rows) {
+    row.visualIds.sort((a, b) => {
+      const visualA = authored.find((entry) => entry.v.id === a)?.v;
+      const visualB = authored.find((entry) => entry.v.id === b)?.v;
+      return (visualA?.x ?? 0) - (visualB?.x ?? 0);
     });
   }
-  return out;
+
+  return { rows, rowOf };
 }
 
-// New finding (advisory only, see below): for each sibling level with at
-// least two authored visuals, compare the authored tab sequence against the
-// layout-inferred one and flag the first point where they diverge.
-function tabOrderLayoutMismatchIssues(p: ParsedPage): Issue[] {
+export function getTabOrderReadingOrderDebug(p: ParsedPage): TabOrderReadingOrderDebug {
   const { authored } = getTabOrderEligibleVisuals(p);
-  const levels = siblingLevels(authored, (e) => e.v.parentGroupId ?? null);
-  const issues: Issue[] = [];
+  const heights = authored
+    .map((entry) => visualHeight(entry.v))
+    .filter((height) => height > 0)
+    .sort((a, b) => a - b);
+  const medianHeight = median(heights) ?? 60;
+  const pageCap = p.height > 0 ? Math.max(64, p.height * 0.12) : Number.POSITIVE_INFINITY;
+  const rowTol = Math.max(64, Math.min(medianHeight * 0.75, pageCap));
+  const { rows, rowOf } = clusterTabOrderRows(authored, rowTol);
+  const expectedEntries = [...authored].sort((a, b) => {
+    const rowA = rowOf.get(a.v.id) ?? 0;
+    const rowB = rowOf.get(b.v.id) ?? 0;
+    if (rowA !== rowB) return rowA - rowB;
+    return a.v.x - b.v.x;
+  });
+  const actualEntries = [...authored].sort((a, b) => a.t - b.t || a.v.x - b.v.x);
+  const expectedIndexById = new Map(expectedEntries.map((entry, index) => [entry.v.id, index]));
+  const flaggedPairs: TabOrderFlaggedPair[] = [];
 
-  for (const [groupId, entries] of levels) {
-    // Nothing to compare with fewer than two authored visuals at this level.
-    if (entries.length < 2) continue;
+  for (let i = 0; i < actualEntries.length; i += 1) {
+    for (let j = i + 1; j < actualEntries.length; j += 1) {
+      const before = actualEntries[i];
+      const after = actualEntries[j];
+      const beforeRow = rowOf.get(before.v.id) ?? 0;
+      const afterRow = rowOf.get(after.v.id) ?? 0;
+      const beforeExpectedIndex = expectedIndexById.get(before.v.id) ?? 0;
+      const afterExpectedIndex = expectedIndexById.get(after.v.id) ?? 0;
+      if (beforeRow > afterRow && beforeExpectedIndex > afterExpectedIndex) {
+        flaggedPairs.push({
+          before: summariseTabOrderVisual(before, rowOf),
+          after: summariseTabOrderVisual(after, rowOf),
+        });
+      }
+    }
+  }
 
-    const authoredOrder = buildAuthoredOrder(entries);
-    const expectedOrder = buildExpectedOrder(entries.map((e) => e.v));
-    if (sameVisualOrder(authoredOrder, expectedOrder)) continue;
+  return {
+    rowTol,
+    medianHeight,
+    heights,
+    rows,
+    authored: authored.map((entry) => summariseTabOrderVisual(entry, rowOf)),
+    expectedSeq: expectedEntries.map((entry) => summariseTabOrderVisual(entry, rowOf)),
+    actualSeq: actualEntries.map((entry) => summariseTabOrderVisual(entry, rowOf)),
+    flaggedPairs,
+  };
+}
 
-    // authoredOrder and expectedOrder are always permutations of the exact
-    // same visual set (both built from `entries`), so findIndex is
-    // guaranteed to find a differing position here - sameVisualOrder just
-    // returned false, and equal-length permutations that aren't identical
-    // must differ somewhere.
-    const mismatchIndex = authoredOrder.findIndex((v, i) => expectedOrder[i]?.id !== v.id);
-    const authoredVisual = authoredOrder[mismatchIndex];
-    const expectedVisual = expectedOrder[mismatchIndex];
-    const groupVisual = groupId ? p.visuals.find((v) => v.id === groupId) ?? null : null;
-    const levelSuffix = groupVisual ? ` inside group "${groupVisual.groupDisplayName?.trim() || "unnamed"}"` : "";
+/** One sibling level of the nested tab order: the top-level visuals, or the children of one group. */
+export interface TabOrderLevel {
+  /** Group container id, or null for the page's top level. */
+  parentId: string | null;
+  /** Selection pane name of the group, or null for the page's top level. */
+  parentName: string | null;
+  visible: ParsedVisual[];
+  authored: { v: ParsedVisual; t: number }[];
+  unauthored: ParsedVisual[];
+  hidden: ParsedVisual[];
+}
 
-    issues.push({
-      id: `${p.id}-tab-layout-mismatch${groupVisual ? `-${groupVisual.id}` : ""}`,
-      category: "tabOrder",
-      severity: "warn",
-      title: `Tab order may not follow the layout${levelSuffix}`,
-      detail: `Position ${mismatchIndex + 1} is "${describeVisual(authoredVisual)}" but the layout suggests "${describeVisual(expectedVisual)}".`,
-      why: "WCAG 2.4.3 (Focus Order) expects the tab sequence to follow a meaningful reading order. This expected order is inferred from visual position only  -  only the report's author truly knows the intended reading order, so treat this as advisory, not a hard rule.",
-      fix: `In Power BI Desktop: View → Selection Pane → Tab Order. Suggested order: ${formatSuggestedOrder(expectedOrder)}.`,
-      pageId: p.id,
-      visualId: groupVisual ? groupVisual.id : undefined,
+/** Absolute page position, falling back to the raw offset for analyses saved before absolute positions were stored. */
+function absX(v: ParsedVisual): number {
+  const value = Number(v.absoluteX);
+  return Number.isFinite(value) ? value : Number(v.x) || 0;
+}
+
+function absY(v: ParsedVisual): number {
+  const value = Number(v.absoluteY);
+  return Number.isFinite(value) ? value : Number(v.y) || 0;
+}
+
+/** Splits a page into sibling levels. Top-level visuals come first, then each group's children in document order. */
+export function getTabOrderSiblingLevels(p: ParsedPage): TabOrderLevel[] {
+  const groupNameById = new Map<string, string | null>();
+  for (const v of p.visuals) {
+    if (isVisualGroup(v)) groupNameById.set(v.id, v.groupDisplayName);
+  }
+  const order: (string | null)[] = [null];
+  const buckets = new Map<string | null, ParsedVisual[]>([[null, []]]);
+  for (const v of p.visuals) {
+    const key = v.parentGroupId && groupNameById.has(v.parentGroupId) ? v.parentGroupId : null;
+    if (!buckets.has(key)) {
+      buckets.set(key, []);
+      order.push(key);
+    }
+    buckets.get(key)!.push(v);
+  }
+  return order.map((key) => {
+    const siblings = buckets.get(key) ?? [];
+    const hidden = siblings.filter((v) => v.isHiddenFromTabOrder);
+    const visible = siblings.filter((v) => !v.isHiddenFromTabOrder);
+    return {
+      parentId: key,
+      parentName: key ? (groupNameById.get(key) ?? null) : null,
+      visible,
+      authored: visible.filter((v) => v.tabOrderIndex != null).map((v) => ({ v, t: v.tabOrderIndex as number })),
+      unauthored: visible.filter((v) => v.tabOrderIndex == null),
+      hidden,
+    };
+  });
+}
+
+/** Phrase naming the enclosing group, used in finding and note text. Empty string at the page's top level. */
+function insideLevel(level: TabOrderLevel): string {
+  if (!level.parentId) return "";
+  const name = level.parentName?.trim();
+  return name ? ` (inside group "${name}")` : " (inside a group)";
+}
+
+// Power BI's "Have tab order match visual order" button is documented as sorting ascending by Y and then X. That is a hypothesis, so it is isolated here and can be changed in one place.
+export function predictButtonOrder(visuals: ParsedVisual[]): ParsedVisual[] {
+  return [...visuals].sort((a, b) => absY(a) - absY(b) || absX(a) - absX(b));
+}
+
+
+/** Share of the smaller box that must be covered before two elements count as substantially overlapping. */
+const OVERLAP_SHARE = 0.5;
+
+function overlapShare(a: ParsedVisual, b: ParsedVisual): number {
+  const width = Math.min(absX(a) + a.w, absX(b) + b.w) - Math.max(absX(a), absX(b));
+  const height = Math.min(absY(a) + a.h, absY(b) + b.h) - Math.max(absY(a), absY(b));
+  if (width <= 0 || height <= 0) return 0;
+  const smaller = Math.min(a.w * a.h, b.w * b.h);
+  if (smaller <= 0) return 0;
+  return (width * height) / smaller;
+}
+
+export type TabOrderNoteKind = "visual-order" | "overlap" | "no-tab-order";
+
+/** Non-scored review note about tab order. These never become findings and never affect the score. */
+export interface TabOrderNote {
+  kind: TabOrderNoteKind;
+  pageId: string;
+  pageName: string;
+  heading: string;
+  items: string[];
+  message: string;
+  /** Page name, or the group name when the note is about one group's own sequence. */
+  levelName?: string;
+  /** 1-based position where the authored order first differs from the expected order. */
+  firstDifference?: number;
+  /** Short plain-language caveats shown under the expected order list. */
+  caveats?: string[];
+}
+
+/** Share of `inner`'s own area that lies inside `outer`. */
+function containedShare(inner: ParsedVisual, outer: ParsedVisual): number {
+  const width = Math.min(absX(inner) + inner.w, absX(outer) + outer.w) - Math.max(absX(inner), absX(outer));
+  const height = Math.min(absY(inner) + inner.h, absY(outer) + outer.h) - Math.max(absY(inner), absY(outer));
+  if (width <= 0 || height <= 0) return 0;
+  const innerArea = inner.w * inner.h;
+  if (innerArea <= 0) return 0;
+  return (width * height) / innerArea;
+}
+
+/** Share of its own area a visual must have inside another before it counts as stacked on it. */
+const OVERLAY_CONTAINMENT = 0.9;
+
+/** Share of the shorter height two visuals must share vertically to sit on the same row. */
+const ROW_VERTICAL_SHARE = 0.5;
+
+/** Shapes, images and text boxes are scaffolding, so they never own a stacked visual. */
+function canBeOverlayBase(v: ParsedVisual): boolean {
+  if (isVisualGroup(v)) return false;
+  return !typeIs(v, "shape", "image", "textbox");
+}
+
+export interface ExpectedTabOrderRow {
+  rowIndex: number;
+  top: number;
+  ids: string[];
+}
+
+export interface ExpectedTabOrderOverlay {
+  overlay: ParsedVisual;
+  base: ParsedVisual;
+}
+
+export interface ExpectedTabOrder {
+  expected: ParsedVisual[];
+  rows: ExpectedTabOrderRow[];
+  overlays: ExpectedTabOrderOverlay[];
+}
+
+/**
+ * Expected reading order for one sibling level, worked out from absolute page
+ * positions only. A visual stacked on another follows its base; everything else
+ * is read row by row, left to right. Advisory: never a finding, never scored.
+ */
+export function computeExpectedTabOrder(visuals: ParsedVisual[]): ExpectedTabOrder {
+  const candidates = visuals.filter((v) => !v.isHiddenFromTabOrder);
+
+  const baseOf = new Map<string, ParsedVisual>();
+  for (const v of candidates) {
+    let best: ParsedVisual | null = null;
+    for (const other of candidates) {
+      if (other.id === v.id || !canBeOverlayBase(other)) continue;
+      // Any base with an area counts, not only a larger one: a chart and a table stacked at almost the same size still belong together.
+      if (other.w * other.h <= 0) continue;
+      if (containedShare(v, other) < OVERLAY_CONTAINMENT) continue;
+      if (!best || other.w * other.h < best.w * best.h) best = other;
+    }
+    if (best) baseOf.set(v.id, best);
+  }
+
+  // Two visuals stacked at about the same size each cover the other, so each picks the other as its base and neither is read at all. Break every such loop by making its top-left visual a base, until every chain of bases ends at a visual that sits on nothing.
+  const inLoop = (start: ParsedVisual): boolean => {
+    const visited = new Set<string>();
+    let current: ParsedVisual | undefined = start;
+    while (current && baseOf.has(current.id)) {
+      if (visited.has(current.id)) return true;
+      visited.add(current.id);
+      current = baseOf.get(current.id);
+    }
+    return false;
+  };
+  for (;;) {
+    const looped = candidates.filter(inLoop).sort((a, b) => absY(a) - absY(b) || absX(a) - absX(b));
+    if (looped.length === 0) break;
+    baseOf.delete(looped[0].id);
+  }
+
+  const overlays: ExpectedTabOrderOverlay[] = candidates
+    .filter((v) => baseOf.has(v.id))
+    .map((v) => ({ overlay: v, base: baseOf.get(v.id) as ParsedVisual }));
+  const overlayIds = new Set(overlays.map((o) => o.overlay.id));
+
+  // Rows: each row is anchored by the topmost unassigned visual; membership is
+  // judged against the anchor only, so rows never chain down the page.
+  const byTop = [...candidates.filter((v) => !overlayIds.has(v.id))]
+    .sort((a, b) => absY(a) - absY(b) || absX(a) - absX(b));
+  const assigned = new Set<string>();
+  const rows: ExpectedTabOrderRow[] = [];
+  for (const anchor of byTop) {
+    if (assigned.has(anchor.id)) continue;
+    assigned.add(anchor.id);
+    const members = [anchor];
+    for (const other of byTop) {
+      if (assigned.has(other.id)) continue;
+      const shared =
+        Math.min(absY(anchor) + anchor.h, absY(other) + other.h) - Math.max(absY(anchor), absY(other));
+      const shorter = Math.min(anchor.h, other.h);
+      if (shorter <= 0 || shared / shorter < ROW_VERTICAL_SHARE) continue;
+      assigned.add(other.id);
+      members.push(other);
+    }
+    members.sort((a, b) => absX(a) - absX(b) || absY(a) - absY(b));
+    rows.push({ rowIndex: rows.length + 1, top: absY(anchor), ids: members.map((m) => m.id) });
+  }
+
+  const overlaysByBase = new Map<string, ParsedVisual[]>();
+  for (const { overlay, base } of overlays) {
+    if (!overlaysByBase.has(base.id)) overlaysByBase.set(base.id, []);
+    (overlaysByBase.get(base.id) as ParsedVisual[]).push(overlay);
+  }
+  for (const list of overlaysByBase.values()) {
+    list.sort((a, b) => absY(a) - absY(b) || absX(a) - absX(b));
+  }
+
+  const byId = new Map(candidates.map((v) => [v.id, v]));
+  const expected: ParsedVisual[] = [];
+  const seen = new Set<string>();
+  const push = (v: ParsedVisual): void => {
+    if (seen.has(v.id)) return;
+    seen.add(v.id);
+    expected.push(v);
+    for (const child of overlaysByBase.get(v.id) ?? []) push(child);
+  };
+  for (const row of rows) {
+    for (const id of row.ids) {
+      const v = byId.get(id);
+      if (v) push(v);
+    }
+  }
+
+  return { expected, rows, overlays };
+}
+
+const EXPECTED_ORDER_CAVEATS = [
+  "This is based on position only. Some authors place a button first or last on purpose, which is fine.",
+  "Power BI's Have tab order match visual order button sorts by top edge then left edge. It can put a visual that is a few pixels higher ahead of one on the same row, and it does not know that a visual stacked on another belongs to it. Pressing it may not give this order.",
+];
+
+/** Non-scored note about one bookmark. Bookmark notes never become findings and never affect the score. */
+export interface BookmarkNote {
+  kind: "bookmark";
+  bookmarkId: string;
+  bookmarkName: string;
+  /** Bookmark folder name, or null when the bookmark is not in a folder. */
+  folderName: string | null;
+  pageId: string | null;
+  /** Page display name, or null when the page is hidden, removed, or not stored in the bookmark. */
+  pageName: string | null;
+  /** True when the bookmark was saved for selected visuals only. */
+  selectedVisualsOnly: boolean;
+  /** Visuals this bookmark shows that are hidden by default or hidden by another bookmark on the same page. */
+  shows: string[];
+  /** Visuals this bookmark hides. */
+  hides: string[];
+  /** Plain-language lines about overlapping visuals while this bookmark is applied. */
+  overlaps: string[];
+  message: string;
+}
+
+/** Smaller box as a share of the larger one before two overlapping visuals count as sharing one position. */
+const SAME_POSITION_AREA_SHARE = 0.5;
+
+/** Collapses repeated names into one line with a count, for example "Shape (no title, no fields) (5)". Keeps first-seen order. */
+function countedNames(names: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const n of names) counts.set(n, (counts.get(n) ?? 0) + 1);
+  return [...counts].map(([n, c]) => (c > 1 ? `${n} (${c})` : n));
+}
+
+/** True when the bookmark key names this visual. PBIR uses the visual folder id; a .pbix layout uses the visual's internal name. */
+function bookmarkKeyMatches(key: string, v: ParsedVisual): boolean {
+  return key === v.name || key === v.id;
+}
+
+/** Lists each bookmark with its page, the visuals it shows and hides, and any visuals that overlap while it is applied. Advisory: never a finding, never scored. */
+export function getBookmarkNotes(report: ParsedReport): BookmarkNote[] {
+  const bookmarks: ParsedBookmark[] = report.bookmarks ?? [];
+  const notes: BookmarkNote[] = [];
+
+  for (const b of bookmarks) {
+    const page = b.pageId ? report.pages.find((p) => p.id === b.pageId || p.name === b.pageId) ?? null : null;
+    const base = {
+      kind: "bookmark" as const,
+      bookmarkId: b.id,
+      bookmarkName: b.name,
+      folderName: b.folderName,
+      pageId: b.pageId,
+      pageName: page ? page.displayName : null,
+      selectedVisualsOnly: b.targetVisuals.length > 0,
+    };
+
+    if (!page) {
+      notes.push({
+        ...base,
+        shows: [],
+        hides: [],
+        overlaps: [],
+        message: b.pageId
+          ? "This bookmark opens a page that is hidden or no longer in the report, so its visuals were not checked."
+          : "This bookmark does not store a page, so its visuals were not checked.",
+      });
+      continue;
+    }
+
+    const applies = (v: ParsedVisual) => b.targetVisuals.length === 0 || b.targetVisuals.some((k) => bookmarkKeyMatches(k, v));
+    const listedHidden = (v: ParsedVisual) =>
+      (isVisualGroup(v) ? b.hiddenGroups : b.hiddenVisuals).some((k) => bookmarkKeyMatches(k, v));
+    const listedShown = (v: ParsedVisual) =>
+      (isVisualGroup(v) ? b.shownGroups : b.shownVisuals).some((k) => bookmarkKeyMatches(k, v));
+    // Visibility while this bookmark is applied. A visual the bookmark does not mention keeps its default visibility.
+    const ownHidden = (v: ParsedVisual): boolean => {
+      if (!applies(v)) return Boolean(v.isHiddenByDefault);
+      if (listedHidden(v)) return true;
+      if (listedShown(v)) return false;
+      return Boolean(v.isHiddenByDefault);
+    };
+    // A visual inside a hidden group is hidden too, however its own setting reads.
+    const byId = new Map(page.visuals.map((v) => [v.id, v] as const));
+    const hiddenHere = (v: ParsedVisual): boolean => {
+      const seen = new Set<string>();
+      let current: ParsedVisual | undefined = v;
+      while (current && !seen.has(current.id)) {
+        if (ownHidden(current)) return true;
+        seen.add(current.id);
+        current = current.parentGroupId ? byId.get(current.parentGroupId) : undefined;
+      }
+      return false;
+    };
+    // A visual "switches" when it is hidden by default or hidden by another bookmark on the same page.
+    const otherBookmarksHide = (v: ParsedVisual) =>
+      bookmarks.some(
+        (o) =>
+          o.id !== b.id &&
+          o.pageId === b.pageId &&
+          (isVisualGroup(v) ? o.hiddenGroups : o.hiddenVisuals).some((k) => bookmarkKeyMatches(k, v)),
+      );
+
+    // Only the visuals the bookmark itself sets are listed, not every visual inside a group it hides.
+    const hidden = page.visuals.filter((v) => applies(v) && listedHidden(v));
+    const shown = page.visuals.filter(
+      (v) => applies(v) && !hiddenHere(v) && (v.isHiddenByDefault || otherBookmarksHide(v)),
+    );
+
+    // Overlaps that involve a visual this bookmark shows or hides. Groups are left out because a group's box always contains its own visuals.
+    const changed = new Set([...hidden, ...shown].map((v) => v.id));
+    const overlaps: string[] = [];
+    const real = page.visuals.filter((v) => !isVisualGroup(v) && !v.isDecorative);
+    for (let i = 0; i < real.length; i += 1) {
+      for (let j = i + 1; j < real.length; j += 1) {
+        const a = real[i];
+        const c = real[j];
+        if (!changed.has(a.id) && !changed.has(c.id)) continue;
+        if (overlapShare(a, c) < OVERLAP_SHARE) continue;
+        const aHidden = hiddenHere(a);
+        const cHidden = hiddenHere(c);
+        if (aHidden && cHidden) continue;
+        if (aHidden !== cHidden) {
+          // A swap is only worth naming when both visuals switch between bookmarks, like a chart and a table that take turns in one position.
+          if (!changed.has(a.id) || !changed.has(c.id)) continue;
+          // "One position" means boxes of a similar size; a small button over a large chart is a different case and is not on screen at the same time anyway.
+          const areaA = a.w * a.h;
+          const areaC = c.w * c.h;
+          if (Math.min(areaA, areaC) < SAME_POSITION_AREA_SHARE * Math.max(areaA, areaC)) continue;
+          const visible = aHidden ? c : a;
+          const swapped = aHidden ? a : c;
+          overlaps.push(`${describeVisual(visible)} and ${describeVisual(swapped)} share one position: this bookmark shows ${describeVisual(visible)} and hides ${describeVisual(swapped)}.`);
+        } else {
+          overlaps.push(`${describeVisual(a)} and ${describeVisual(c)} overlap while this bookmark is applied.`);
+        }
+      }
+    }
+
+    let message: string;
+    if (hidden.length === 0 && shown.length === 0) {
+      message = `On page "${page.displayName}", this bookmark does not show or hide any visuals. It may store filters, slicer selections or the page only.`;
+    } else {
+      message = `On page "${page.displayName}", this bookmark changes which visuals are shown.`;
+    }
+    if (base.selectedVisualsOnly) message += " It was saved for selected visuals only, so it leaves every other visual as it is.";
+
+    notes.push({
+      ...base,
+      shows: countedNames(shown.map((v) => describeVisual(v))),
+      hides: countedNames(hidden.map((v) => describeVisual(v))),
+      overlaps: [...new Set(overlaps)],
+      message,
     });
   }
 
-  return issues;
+  return notes;
+}
+
+export function getTabOrderNotesForPage(p: ParsedPage): TabOrderNote[] {
+  const levels = getTabOrderSiblingLevels(p);
+  const notes: TabOrderNote[] = [];
+
+  // a) Authored sequence differs from the order the layout suggests, per sibling level.
+  for (const level of levels) {
+    if (level.authored.length < 2) continue;
+    const authoredSeq = [...level.authored].sort((a, b) => a.t - b.t).map((e) => e.v);
+    const { expected } = computeExpectedTabOrder(authoredSeq);
+    let firstDifference = 0;
+    for (let i = 0; i < expected.length; i += 1) {
+      if (authoredSeq[i]?.id !== expected[i].id) {
+        firstDifference = i + 1;
+        break;
+      }
+    }
+    if (firstDifference === 0) continue;
+    const levelName = level.parentId
+      ? (level.parentName?.trim() || "an unnamed group")
+      : p.displayName;
+    notes.push({
+      kind: "visual-order",
+      pageId: p.id,
+      pageName: p.displayName,
+      heading: level.parentId
+        ? `Tab order in group "${levelName}"`
+        : `Tab order on page "${levelName}"`,
+      levelName,
+      firstDifference,
+      items: expected.map((v) => describeVisual(v)),
+      message:
+        "The tab order does not follow the layout. Reading the layout row by row, left to right, the expected order is:",
+      caveats: EXPECTED_ORDER_CAVEATS,
+    });
+  }
+
+
+  // b) Substantially overlapping siblings, where position cannot settle the reading order.
+  const overlapItems: string[] = [];
+  for (const level of levels) {
+    const candidates = level.visible.filter((v) => !v.isDecorative && !isVisualGroup(v));
+    for (let i = 0; i < candidates.length; i += 1) {
+      for (let j = i + 1; j < candidates.length; j += 1) {
+        if (overlapShare(candidates[i], candidates[j]) < OVERLAP_SHARE) continue;
+        overlapItems.push(
+          `${describeVisual(candidates[i])} and ${describeVisual(candidates[j])}${insideLevel(level)}.`,
+        );
+      }
+    }
+  }
+  if (overlapItems.length > 0) {
+    notes.push({
+      kind: "overlap",
+      pageId: p.id,
+      pageName: p.displayName,
+      heading: "Overlapping elements",
+      items: overlapItems.slice(0, 6),
+      message: "These elements overlap, so their reading order cannot be worked out from position. Check their order in the Tab order tab.",
+    });
+  }
+
+  // c) Visible elements with no authored tab order at all.
+  const unauthoredItems: string[] = [];
+  for (const level of levels) {
+    for (const v of level.unauthored) {
+      unauthoredItems.push(`${describeVisual(v)}${insideLevel(level)}.`);
+    }
+  }
+  if (unauthoredItems.length > 0) {
+    notes.push({
+      kind: "no-tab-order",
+      pageId: p.id,
+      pageName: p.displayName,
+      heading: "No tab order set",
+      items: unauthoredItems.slice(0, 8),
+      message: "Power BI then uses its default order, which follows the order visuals were added and often does not match the reading order. Use 'Have tab order match visual order' in the Tab order tab, then review the result.",
+    });
+  }
+
+  return notes;
 }
 
 function tabOrderRulesForPage(p: ParsedPage): Issue[] {
   const issues: Issue[] = [];
-  const { authored } = getTabOrderEligibleVisuals(p);
-  const decorative = p.visuals.filter((v) => v.isDecorative);
+  const levels = getTabOrderSiblingLevels(p);
+  // Group containers are themselves tab stops among their siblings, so they take part in the duplicate check. Decorative elements inside groups are included too.
+  const decorative = p.visuals.filter((v) => v.isDecorative && !isVisualGroup(v));
 
-  // 1. Decorative-but-focusable suggestions. Skip when author already set -1.
-  //    Per-visual, not scoped by sibling level  -  a group itself is never
-  //    decorative, so this never needs to reason about nesting.
+  // 1. Decorative-but-focusable suggestions. Skip when author already hid the element from the tab order.
   for (const v of decorative) {
     if (!v.isHiddenFromTabOrder && v.tabOrderIndex != null) {
       issues.push({
@@ -919,45 +1213,34 @@ function tabOrderRulesForPage(p: ParsedPage): Issue[] {
         title: "Decorative element receives keyboard focus",
         detail: `${describeVisual(v)} appears decorative but has tab order ${v.tabOrderIndex}. Keyboard users will land on it with nothing to read.`,
         why: "WCAG 2.4.3  -  focus order must be meaningful. Decorative shapes shouldn't receive focus.",
-        fix: "In Power BI Desktop: View → Selection Pane → Tab Order → set this element's tab order to '-' (hidden) so it's skipped.",
+        fix: "Open the Selection pane, choose the Tab order tab, and select the eye icon next to this element to hide it from the tab order.",
         pageId: p.id,
         visualId: v.id,
       });
     }
   }
 
-  // 2. Duplicate tab order values, scoped to siblings at the same nesting
-  //    level. A value shared between a top-level visual and a visual inside
-  //    a group (or between two different groups) is not a real duplicate to
-  //    a keyboard user - they're never in the same tab-order sequence, since
-  //    Power BI resolves each group's internal tab order independently of
-  //    the page's top-level sequence.
-  const levels = siblingLevels(authored, (e) => e.v.parentGroupId ?? null);
-  for (const [groupId, levelEntries] of levels) {
-    const byVal = new Map<number, typeof authored>();
-    for (const e of levelEntries) {
+  // 2. Duplicate tab order values, evaluated only among siblings because each group has its own sequence.
+  for (const level of levels) {
+    const byVal = new Map<number, { v: ParsedVisual; t: number }[]>();
+    for (const e of level.authored) {
       if (!byVal.has(e.t)) byVal.set(e.t, []);
       byVal.get(e.t)!.push(e);
     }
-    for (const [t, group] of byVal) {
-      if (group.length > 1) {
-        issues.push({
-          id: `${p.id}-tab-duplicate-${t}${groupId ? `-${groupId}` : ""}`,
-          category: "tabOrder",
-          severity: "fail",
-          title: `Duplicate tab order value (${t})`,
-          detail: `${group.length} elements share tab order ${t}: ${group.map((g) => describeVisual(g.v)).join("; ")}.`,
-          why: "Duplicate focus indices make keyboard navigation unpredictable  -  screen-reader users may skip or revisit the same content.",
-          fix: "View → Selection Pane → Tab Order. Give each focusable element a unique position in the sequence.",
-          pageId: p.id,
-        });
-      }
+    for (const [t, sharing] of byVal) {
+      if (sharing.length < 2) continue;
+      issues.push({
+        id: level.parentId ? `${p.id}-tab-duplicate-${level.parentId}-${t}` : `${p.id}-tab-duplicate-${t}`,
+        category: "tabOrder",
+        severity: "fail",
+        title: `Duplicate tab order value (${t})`,
+        detail: `${sharing.length} elements share tab order ${t}${insideLevel(level)}: ${sharing.map((g) => describeVisual(g.v)).join("; ")}.`,
+        why: "Duplicate focus indices make keyboard navigation unpredictable  -  screen-reader users may skip or revisit the same content.",
+        fix: "View → Selection Pane → Tab Order. Give each focusable element a unique position in the sequence.",
+        pageId: p.id,
+      });
     }
   }
-
-  // 3. Tab order vs. inferred layout reading order (new, warn-only  -  see
-  //    tabOrderLayoutMismatchIssues doc comment).
-  issues.push(...tabOrderLayoutMismatchIssues(p));
 
   return issues;
 }
@@ -1042,17 +1325,28 @@ function targetSizeRule(v: ParsedVisual, canvasH: number): Issue | null {
 export function analyze(report: ParsedReport, selection: CheckSelection = ALL_CHECKS): AnalysisResult {
   const requiredMinPt = minFontPt(report.canvasWidth, report.canvasHeight);
   const pages: PageReport[] = report.pages.map((p) => {
+    // Selection pane names of the group containers on this page, used to name the enclosing group in child alt text details.
+    const groupNameById = new Map<string, string | null>();
+    for (const v of p.visuals) {
+      if (isVisualGroup(v)) groupNameById.set(v.id, v.groupDisplayName);
+    }
+
     const visualReports: VisualReport[] = p.visuals.map((v) => {
       const issues: Issue[] = [];
+      // Group containers are evaluated for alt text only. Titles, axis titles, font scaling,
+      // contrast and target size ignore group boxes, because those properties belong to
+      // individual visuals. Clutter ignores the group box itself but counts every visual inside
+      // it, using absolute page positions, so nothing is counted twice and no false overlap is
+      // created. Tab order does NOT ignore groups: a group is a tab stop among its neighbours.
+      const isGroup = isVisualGroup(v);
       if (selection.altText) {
-        const alt = altTextRule(v);
+        const alt = altTextRule(v, groupNameById);
         if (alt) issues.push(alt);
       }
+      if (isGroup) return { visual: v, issues, contrastChecks: [] };
       if (selection.visualTitles) {
         const title = visualTitleRule(v);
         if (title) issues.push(title);
-        const groupName = visualGroupNameRule(v);
-        if (groupName) issues.push(groupName);
       }
       if (selection.axisTitles) {
         issues.push(...axisTitleRule(v));
@@ -1090,17 +1384,27 @@ export function analyze(report: ParsedReport, selection: CheckSelection = ALL_CH
     }
 
     // Clutter should reflect *data visualisations* only  -  exclude shapes,
-    // text/page-title boxes, images, navigation buttons, slicers and visual
-    // groups (see isDataVisual above), which contribute decoration, controls
-    // or pure layout scaffolding rather than information density. We match
-    // by substring on the lowercased type so we also catch variants like
-    // "advancedSlicerVisual", "imageVisual", "basicShape", custom visuals
-    // whose id contains "slicer", etc.
+    // text/page-title boxes, images, navigation buttons and slicers, which
+    // contribute decoration or controls rather than information density.
+    // We match by substring on the lowercased type so we also catch variants
+    // like "advancedSlicerVisual", "imageVisual", "basicShape", custom
+    // visuals whose id contains "slicer", etc.
+    const NON_DATA_PATTERNS = ["shape", "textbox", "image", "button", "navigator", "slicer"];
+    // "visualgroup" is excluded because a group's bounding box overlaps its own children, which would inflate overlap and density.
+    const NON_DATA_EXACT = new Set(["text", "label", "header", "background", "visualgroup"]);
+    const isDataVisual = (v: ParsedVisual) => {
+      const t = (v.type ?? "").toLowerCase().trim();
+      if (!t || t === "unknown") return false;
+      if (NON_DATA_EXACT.has(t)) return false;
+      return !NON_DATA_PATTERNS.some((p) => t.includes(p));
+    };
     const dataVisuals = p.visuals.filter(isDataVisual);
     const clutter = clutterIndex(
       p.width,
       p.height,
-      dataVisuals.map((v) => ({ id: v.id, type: v.type, x: v.x, y: v.y, w: v.w, h: v.h }))
+      // Absolute page positions, so a visual inside a group is counted and placed exactly as if
+      // it were not grouped.
+      dataVisuals.map((v) => ({ id: v.id, type: v.type, x: absX(v), y: absY(v), w: v.w, h: v.h }))
     );
     const groupedNote = clutter.groupedCardCount > 0
       ? ` (grouped ${clutter.groupedCardCount + 1} adjacent card visuals into ${clutter.groupedCardCount > 0 ? "KPI strips" : "a strip"})`
@@ -1165,6 +1469,7 @@ export function analyze(report: ParsedReport, selection: CheckSelection = ALL_CH
       if (i.severity === "warn") totalWarns++;
     }
     for (const v of p.visuals) {
+      // Group containers count as visuals: keyboard and screen reader users land on a group as its own stop, so it is part of what the report asks them to move through.
       visualCount++;
       for (const i of v.issues) {
         if (i.severity === "fail") byCategory[i.category].fail++;
@@ -1190,6 +1495,7 @@ export function analyze(report: ParsedReport, selection: CheckSelection = ALL_CH
     runCvdSimulator: !!selection.colourblind,
     runCustomVisualsCheck: !!selection.customVisuals,
     pages,
+    bookmarks: report.bookmarks ?? [],
     summary: {
       pageCount: pages.length,
       visualCount,

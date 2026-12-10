@@ -1,7 +1,7 @@
 import path from "node:path";
 import { loadPbirFromFolder } from "../src/io/loadFromFolder";
 import { analyze, ALL_CHECKS, type AnalysisResult, type Issue } from "../src/lib/rulesEngine";
-import { assignTabOrderRanks, type ParsedVisual, type ParsedPage, type ParsedReport } from "../src/lib/pbixParser";
+import { finalisePageVisuals, type ParsedVisual, type ParsedPage, type ParsedReport } from "../src/lib/pbixParser";
 
 const DEFAULT_FIXTURE = path.join(__dirname, "thin-report", "ThinReport.Report");
 
@@ -67,11 +67,11 @@ export function makeVisual(o: {
     isDecorative: o.isDecorative ?? false,
     groupDisplayName: o.groupDisplayName ?? null,
     parentGroupId: o.parentGroupId ?? null,
-    // Left null here (like extractVisual does) - makePage below runs every
-    // page's visuals through assignTabOrderRanks, the same whole-page pass
-    // extractPage uses, so a test only has to set tabOrderIndex and gets a
-    // realistic tabOrderRank for free.
-    tabOrderRank: null,
+    // Filled in by makePage through finalisePageVisuals, the same page-level pass extractPage uses.
+    absoluteX: o.x ?? 0,
+    absoluteY: o.y ?? 0,
+    tabOrderPath: null,
+    tabOrderLabel: null,
   };
 }
 
@@ -84,10 +84,7 @@ export function makePage(id: string, visuals: ParsedVisual[], o?: { width?: numb
     height: o?.height ?? 720,
     hidden: false,
     pageTitleVisible: true,
-    // Mirrors extractPage (pbixParser.ts): tabOrderRank is derived once per
-    // page from the raw tabOrderIndex values, so tests that only set
-    // tabOrderIndex get realistic, order-correct ranks automatically.
-    visuals: assignTabOrderRanks(visuals),
+    visuals: finalisePageVisuals(visuals),
   };
 }
 

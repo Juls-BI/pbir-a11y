@@ -51,59 +51,28 @@ export interface ParsedVisual {
    */
   tabOrder: number | null;
   /** Normalised authored tab position. Hidden visuals are represented by
-   *  isHiddenFromTabOrder=true and tabOrderIndex=null, not as an authored index.
-   *
-   *  IMPORTANT - this field means two DIFFERENT things depending on whether
-   *  normalisePowerBiLayoutTabOrder (below) fired for this page:
-   *   - Usually (raw values NOT all non-negative multiples of 1000): this is
-   *     the untouched raw authored value, where empirically a HIGHER number
-   *     is EARLIER in the tab sequence (confirmed against a real PBIP page
-   *     authored 25/20/15/10/5/0, in that tab-sequence order).
-   *   - When normalisePowerBiLayoutTabOrder's narrow heuristic fires (all
-   *     authored values on the page are unique, non-negative, multiples of
-   *     1000, matching the pattern PBIR appears to use for group-internal
-   *     tabOrder): this has been REWRITTEN to a 1..N rank where 1 = the
-   *     visual with the LARGEST raw value (i.e. rank 1 = first), which is
-   *     ASCENDING - the opposite comparison direction from the usual case.
-   *  Nothing downstream can tell which of the two it's looking at from the
-   *  number alone, so do not compare this field directly to build an
-   *  authored order - use tabOrderRank instead, which is always the same
-   *  direction regardless of which case applies. This field, and
-   *  normalisePowerBiLayoutTabOrder itself, are left exactly as they were:
-   *  every existing consumer (including anything that displays a raw tab
-   *  order value to the user) keeps behaving exactly as before. */
+   *  isHiddenFromTabOrder=true and tabOrderIndex=null, not as an authored index. */
   tabOrderIndex: number | null;
-  /** The visual's position in the true authored tab sequence: 1 = first, 2 =
-   *  second, etc. Unlike tabOrderIndex, this is ALWAYS "ascending, 1 =
-   *  first" - regardless of whether normalisePowerBiLayoutTabOrder fired for
-   *  this page - so any code that needs to know the real authored order
-   *  should sort by this field, ascending, and never by tabOrderIndex.
-   *  Computed once per page (see assignTabOrderRanks below) from every
-   *  non-hidden, tabOrder-authored visual's UNTOUCHED raw tabOrder value, by
-   *  sorting descending (largest raw value = rank 1) and numbering 1..N -
-   *  deliberately computed from the pristine raw value, before
-   *  normalisePowerBiLayoutTabOrder has a chance to rewrite tabOrderIndex,
-   *  so it means the same thing whether or not that function ends up
-   *  firing. Null for a hidden or unauthored (tabOrderIndex == null) visual. */
-  tabOrderRank: number | null;
   /** True only when Power BI explicitly marks the visual as excluded from the
    *  Selection pane tab sequence. This is distinct from an unset tab order. */
   isHiddenFromTabOrder: boolean;
   /** True when the visual has no semantic content (empty shape/image) and
    *  should not normally receive focus. */
   isDecorative: boolean;
-  /** For a `type === "visualGroup"` container only: the author-given group
-   *  name (Selection pane label), e.g. "Regional KPIs". Null for every other
-   *  visual type, and for a group whose name was never set. */
+  /** Selection pane name of a group container. Null for anything that is not a group. */
   groupDisplayName: string | null;
-  /** The `id` of the visual-group container this visual is nested inside
-   *  (Selection pane grouping), or null when the visual sits directly on the
-   *  page. Populated from PBIR's `parentGroupName` (see pbirParser.ts); a
-   *  visual group container can itself be nested inside another group, so
-   *  this forms a chain, not just one level. Currently only populated for
-   *  PBIR (PBIP) projects - the legacy .pbix Layout code path does not
-   *  resolve group nesting, so this is always null there. */
+  /** Id of the enclosing group container, or null when the visual is not inside a group. Supports nested groups. */
   parentGroupId: string | null;
+  /** Page position on the canvas: own x plus the x of every parent group up the chain. Equals x when the visual is not inside a group. */
+  absoluteX: number;
+  /** Page position on the canvas: own y plus the y of every parent group up the chain. Equals y when the visual is not inside a group. */
+  absoluteY: number;
+  /** Tab order rank at each nesting level, outermost first. Null when the visual has no authored tab order or is hidden from it. */
+  tabOrderPath: number[] | null;
+  /** Human-readable form of tabOrderPath, for example "1.2". Null when there is no authored tab order. */
+  tabOrderLabel: string | null;
+  /** True when the visual is hidden on the page until something shows it, usually a bookmark (Selection pane eye icon closed). PBIR `isHidden`, or `display.mode` "hidden" in a .pbix layout. */
+  isHiddenByDefault?: boolean;
   rawObjects?: any;
 }
 
@@ -118,6 +87,26 @@ export interface ParsedPage {
   visuals: ParsedVisual[];
 }
 
+/** One bookmark, flattened out of any bookmark folder. Visual and group keys are the internal names Power BI uses in the layout (PBIR folder ids). */
+export interface ParsedBookmark {
+  id: string;
+  name: string;
+  /** Bookmark folder name in the Bookmarks pane, or null when the bookmark is not in a folder. */
+  folderName: string | null;
+  /** Internal name of the page the bookmark opens, or null when it does not store one. */
+  pageId: string | null;
+  /** Visuals the bookmark hides. */
+  hiddenVisuals: string[];
+  /** Visuals the bookmark stores as visible. */
+  shownVisuals: string[];
+  /** Groups the bookmark hides. */
+  hiddenGroups: string[];
+  /** Groups the bookmark stores as visible. */
+  shownGroups: string[];
+  /** When not empty, the bookmark was saved for "Selected visuals" only and applies to these visuals alone. */
+  targetVisuals: string[];
+}
+
 export interface ParsedReport {
   fileName: string;
   fileSize: number;
@@ -125,6 +114,52 @@ export interface ParsedReport {
   canvasHeight: number;
   themeColors: string[];
   pages: ParsedPage[];
+  /** Bookmarks saved in the report. Optional so reports built before bookmark support still type check. */
+  bookmarks?: ParsedBookmark[];
+}
+
+/** Reads the bookmark list from a report config (.pbix Layout config, or the one PBIR synthesises). Folders are flattened and keep their name on each bookmark. */
+export function extractBookmarks(cfg: any): ParsedBookmark[] {
+  const out: ParsedBookmark[] = [];
+  const walk = (items: any[], folderName: string | null) => {
+    for (const raw of items ?? []) {
+      const b = expand(raw) ?? {};
+      if (Array.isArray(b.children)) {
+        walk(b.children, String(b.displayName ?? b.name ?? "Folder"));
+        continue;
+      }
+      const state = expand(b.explorationState) ?? {};
+      const pageId = state.activeSection != null ? String(state.activeSection) : null;
+      const section = pageId ? (expand(state.sections)?.[pageId] ?? {}) : {};
+      const hiddenVisuals: string[] = [];
+      const shownVisuals: string[] = [];
+      for (const [name, vcRaw] of Object.entries<any>(expand(section.visualContainers) ?? {})) {
+        const vc = expand(vcRaw) ?? {};
+        const mode = vc.singleVisual?.display?.mode ?? vc.singleVisualGroup?.display?.mode ?? vc.display?.mode;
+        (String(mode).toLowerCase() === "hidden" ? hiddenVisuals : shownVisuals).push(name);
+      }
+      const hiddenGroups: string[] = [];
+      const shownGroups: string[] = [];
+      for (const [name, gRaw] of Object.entries<any>(expand(section.visualContainerGroups) ?? {})) {
+        const g = expand(gRaw) ?? {};
+        (g.isHidden === true ? hiddenGroups : shownGroups).push(name);
+      }
+      const options = expand(b.options) ?? {};
+      out.push({
+        id: String(b.name ?? `bookmark-${out.length + 1}`),
+        name: String(b.displayName ?? b.name ?? "Bookmark"),
+        folderName,
+        pageId,
+        hiddenVisuals,
+        shownVisuals,
+        hiddenGroups,
+        shownGroups,
+        targetVisuals: Array.isArray(options.targetVisualNames) ? options.targetVisualNames.map(String) : [],
+      });
+    }
+  };
+  walk(Array.isArray(cfg?.bookmarks) ? cfg.bookmarks : [], null);
+  return out;
 }
 
 export class PBIXParseError extends Error {
@@ -374,10 +409,6 @@ function extractTabOrderState(...sources: any[]): { tabOrderIndex: number | null
   for (const source of sources) {
     if (source == null) continue;
     if (typeof source === "number") {
-      // Any negative value means "hidden from tab order" (Selection pane →
-      // "-"). Legacy reports use -1; PBIR writes the visual's former
-      // position negated (e.g. -1001, -3001) when it is hidden, so checking
-      // only for -1 would misreport hidden decorative elements as focusable.
       if (source < 0) return { tabOrderIndex: null, isHiddenFromTabOrder: true };
       return { tabOrderIndex: Math.round(source), isHiddenFromTabOrder: false };
     }
@@ -473,11 +504,105 @@ function normalisePowerBiLayoutTabOrder(visuals: ParsedVisual[]): ParsedVisual[]
   });
 }
 
+/** Key identifying a sibling level: the enclosing group id, or the page root. */
+function siblingLevelKey(v: ParsedVisual): string {
+  return v.parentGroupId ?? "__root__";
+}
+
+// Power BI tab order is nested, so the legacy layout values are normalised per sibling level (visuals that share a parent group, with top-level visuals as one level) rather than page-wide.
+function normaliseTabOrderPerSiblingLevel(visuals: ParsedVisual[]): ParsedVisual[] {
+  const levels = new Map<string, ParsedVisual[]>();
+  for (const v of visuals) {
+    const key = siblingLevelKey(v);
+    if (!levels.has(key)) levels.set(key, []);
+    levels.get(key)!.push(v);
+  }
+  const replacements = new Map<string, ParsedVisual>();
+  for (const siblings of levels.values()) {
+    const normalised = normalisePowerBiLayoutTabOrder(siblings);
+    normalised.forEach((v, index) => {
+      if (v !== siblings[index]) replacements.set(v.id, v);
+    });
+  }
+  if (replacements.size === 0) return visuals;
+  return visuals.map((v) => replacements.get(v.id) ?? v);
+}
+
+// Children of a group are positioned relative to the group, so the page position is the child's own offset plus the offset of every parent group up the chain.
+function assignAbsolutePositions(visuals: ParsedVisual[]): void {
+  const byId = new Map(visuals.map((v) => [v.id, v]));
+  const resolved = new Map<string, { x: number; y: number }>();
+  const resolve = (v: ParsedVisual, seen: Set<string>): { x: number; y: number } => {
+    const cached = resolved.get(v.id);
+    if (cached) return cached;
+    let out = { x: Number(v.x) || 0, y: Number(v.y) || 0 };
+    const parent = v.parentGroupId ? byId.get(v.parentGroupId) : undefined;
+    if (parent && !seen.has(parent.id)) {
+      seen.add(parent.id);
+      const parentPos = resolve(parent, seen);
+      out = { x: out.x + parentPos.x, y: out.y + parentPos.y };
+    }
+    resolved.set(v.id, out);
+    return out;
+  };
+  for (const v of visuals) {
+    const pos = resolve(v, new Set([v.id]));
+    v.absoluteX = pos.x;
+    v.absoluteY = pos.y;
+  }
+}
+
+// Rank authored, visible visuals inside each sibling level from 1, then build the nested label ("1", "1.2") by walking up the group chain.
+function assignTabOrderPaths(visuals: ParsedVisual[]): void {
+  const byId = new Map(visuals.map((v) => [v.id, v]));
+  const levels = new Map<string, ParsedVisual[]>();
+  for (const v of visuals) {
+    const key = siblingLevelKey(v);
+    if (!levels.has(key)) levels.set(key, []);
+    levels.get(key)!.push(v);
+  }
+  const rankById = new Map<string, number>();
+  for (const siblings of levels.values()) {
+    siblings
+      .filter((v) => !v.isHiddenFromTabOrder && v.tabOrderIndex != null)
+      .sort((a, b) => (a.tabOrderIndex as number) - (b.tabOrderIndex as number) || a.z - b.z)
+      .forEach((v, index) => rankById.set(v.id, index + 1));
+  }
+  const pathOf = (v: ParsedVisual, seen: Set<string>): number[] | null => {
+    const rank = rankById.get(v.id);
+    if (rank == null) return null;
+    const parent = v.parentGroupId ? byId.get(v.parentGroupId) : undefined;
+    if (parent && !seen.has(parent.id)) {
+      seen.add(parent.id);
+      const parentPath = pathOf(parent, seen);
+      if (parentPath) return [...parentPath, rank];
+    }
+    return [rank];
+  };
+  for (const v of visuals) {
+    const path = pathOf(v, new Set([v.id]));
+    v.tabOrderPath = path;
+    v.tabOrderLabel = path ? path.join(".") : null;
+  }
+}
+
+
+
+/** Page-level passes run after every visual is extracted: tab order normalised per sibling level, then page positions and nested tab order labels. Exported so tests can build pages the same way. */
+export function finalisePageVisuals(rawVisuals: ParsedVisual[]): ParsedVisual[] {
+  const visuals = normaliseTabOrderPerSiblingLevel(rawVisuals);
+  assignAbsolutePositions(visuals);
+  assignTabOrderPaths(visuals);
+  return visuals;
+}
+
 // ---- Visual extraction ----
 
 function extractVisual(visualContainer: any, idx: number): ParsedVisual {
   const cfg = expand(visualContainer.config);
-  const single = cfg?.singleVisual ?? {};
+  // A group container stores its metadata under singleVisualGroup (legacy Report/Layout) or visualGroup (PBIR visual.json) instead of singleVisual.
+  const groupCfg = cfg?.singleVisualGroup ?? cfg?.visualGroup ?? null;
+  const single = cfg?.singleVisual ?? groupCfg ?? {};
   const objects = single.objects ?? {};
   const vcObjects = single.vcObjects ?? {};
 
@@ -603,17 +728,25 @@ function extractVisual(visualContainer: any, idx: number): ParsedVisual {
       break;
     }
   }
+  // Group alt text is always static (a group cannot use conditional formatting), but its storage path varies, so sweep the group config as a fallback.
+  if (!altText && groupCfg) {
+    for (const candidate of collect(groupCfg, (k) => k === "altText")) {
+      const t = findText(candidate);
+      if (t) {
+        altText = t;
+        break;
+      }
+    }
+  }
 
-  const visualType = single.visualType ?? single.type ?? "unknown";
-
-  // A visual-group container's author-given name lives on the raw PBIR JSON
-  // (`visualGroup.displayName`), carried through unchanged as rawVisual by
-  // the PBIR split-file loader. It has no equivalent in objects/vcObjects,
-  // so it can't be picked up by the generic title extraction above.
-  const groupDisplayName =
-    String(visualType).toLowerCase() === "visualgroup"
-      ? (findText(visualContainer.rawVisual?.visualGroup?.displayName) ?? null)
-      : null;
+  const visualType = groupCfg ? "visualGroup" : (single.visualType ?? single.type ?? "unknown");
+  const groupDisplayName = groupCfg ? (findText(groupCfg.displayName) ?? null) : null;
+  // Raw parentGroupName reference. extractPage resolves it to the enclosing group's visual id.
+  const rawParentGroupName =
+    findText(cfg?.parentGroupName) ??
+    findText(single.parentGroupName) ??
+    findText(visualContainer.parentGroupName) ??
+    null;
 
   // Detect human-readable text inside shapes/textboxes/images. Power BI
   // stores rich-text content as runs of `textRuns[].value` inside
@@ -714,13 +847,19 @@ function extractVisual(visualContainer: any, idx: number): ParsedVisual {
     ["text", "label", "header", "background"].includes(typeLc);
   const isDecorative = isShapeOrImage && !hasText && !altText && fieldSet.size === 0 && !titleText;
 
-  const visualId = String(visualContainer.id ?? single.name ?? visualContainer.name ?? `v${idx}`);
-  const displayName = titleText ?? String(single.name ?? visualContainer.name ?? `Visual ${idx + 1}`);
+  // Group containers keep their identifier on the config itself, and child visuals reference it through parentGroupName.
+  const internalName = single.name ?? cfg?.name ?? visualContainer.name ?? `Visual ${idx + 1}`;
+  const visualId = String(visualContainer.id ?? single.name ?? cfg?.name ?? visualContainer.name ?? `v${idx}`);
+  // PBIR stores "hidden until shown" as isHidden on visual.json; a .pbix layout stores it as display.mode "hidden" on the visual config.
+  const rawVisual = visualContainer.rawVisual ?? cfg?.rawVisual ?? null;
+  const displayMode = String(single?.display?.mode ?? cfg?.singleVisual?.display?.mode ?? "").toLowerCase();
+  const isHiddenByDefault = rawVisual?.isHidden === true || displayMode === "hidden";
+  const displayName = titleText ?? groupDisplayName ?? String(internalName);
 
   return {
     visualId,
     id: visualId,
-    name: String(single.name ?? visualContainer.name ?? `Visual ${idx + 1}`),
+    name: String(internalName),
     displayName,
     type: String(visualType),
     x, y, width: w, height: h, w, h, z,
@@ -747,93 +886,14 @@ function extractVisual(visualContainer: any, idx: number): ParsedVisual {
     isHiddenFromTabOrder: tabOrderState.isHiddenFromTabOrder,
     isDecorative,
     groupDisplayName,
-    // Resolved to a real group id (or left null) by extractPage's group-
-    // linking pass below, once every container's own id is known - a raw
-    // visualContainer only carries the *name* it was authored under
-    // (`parentGroupName`), not the id extractVisual assigns above.
-    parentGroupId: null,
-    // Filled in by assignTabOrderRanks, called by extractPage on this whole
-    // page's freshly-extracted visuals, before anything else (including
-    // normalisePowerBiLayoutTabOrder) has a chance to touch tabOrderIndex.
-    tabOrderRank: null,
+    parentGroupId: rawParentGroupName,
+    absoluteX: x,
+    absoluteY: y,
+    tabOrderPath: null,
+    tabOrderLabel: null,
+    isHiddenByDefault,
     rawObjects: { objects, vcObjects, config: cfg, visualContainer },
   };
-}
-
-/**
- * Computes `tabOrderRank` for every non-hidden, tabOrder-authored visual on a
- * page, in one whole-page pass: sort descending by the visual's UNTOUCHED raw
- * tabOrderIndex (largest raw value = rank 1, per the confirmed real-world
- * rule "a higher raw tabOrder value is earlier in the tab sequence" - see the
- * doc comment on ParsedVisual.tabOrderRank), and number the result 1..N.
- * Must run before normalisePowerBiLayoutTabOrder, which mutates
- * tabOrder/tabOrderIndex under a separate, narrower heuristic - this function
- * and that one are intentionally independent, so tabOrderRank means the same
- * thing ("1 = first") whether or not that later step ends up firing.
- * A visual with no rank (hidden, or no authored tabOrder) is returned
- * unchanged, with tabOrderRank left at whatever it already was (null, coming
- * out of extractVisual).
- */
-export function assignTabOrderRanks(visuals: ParsedVisual[]): ParsedVisual[] {
-  const rankedIds = visuals
-    .filter((v) => !v.isHiddenFromTabOrder && v.tabOrderIndex != null)
-    .sort((a, b) => (b.tabOrderIndex as number) - (a.tabOrderIndex as number))
-    .map((v) => v.id);
-  const rankById = new Map<string, number>(rankedIds.map((id, i) => [id, i + 1]));
-  return visuals.map((v) => {
-    const rank = rankById.get(v.id);
-    return rank != null ? { ...v, tabOrderRank: rank } : v;
-  });
-}
-
-/**
- * Resolves every visual's `x`/`y` from group-relative to page-absolute, by
- * walking each visual's `parentGroupId` chain and summing each ancestor
- * group's own (already-resolved) position. A visual with no parentGroupId is
- * already page-absolute and is returned unchanged. Handles arbitrary nesting
- * depth (a group inside a group) and is defensive against a cyclic parent
- * chain, which should never occur but would otherwise recurse forever.
- *
- * Nothing downstream is expected to want the pre-resolution, group-relative
- * x/y, so this overwrites x/y in place (on new visual objects) rather than
- * adding separate "absolute" fields - every rule that reads v.x/v.y
- * (clutter, tab order, target size, ...) automatically gets correct,
- * page-absolute coordinates. Do not "fix" x/y back to group-relative later:
- * post-resolution, x/y are always page-absolute.
- */
-export function resolveAbsolutePositions(visuals: ParsedVisual[]): ParsedVisual[] {
-  const byId = new Map(visuals.map((v) => [v.id, v] as const));
-  const resolvedX = new Map<string, number>();
-  const resolvedY = new Map<string, number>();
-  const inProgress = new Set<string>();
-
-  function resolve(v: ParsedVisual): { x: number; y: number } {
-    const cached = resolvedX.has(v.id) ? { x: resolvedX.get(v.id)!, y: resolvedY.get(v.id)! } : null;
-    if (cached) return cached;
-    const parent = v.parentGroupId != null ? byId.get(v.parentGroupId) : undefined;
-    // No parent, parent not found (e.g. parentGroupName referenced a group
-    // that doesn't exist on this page), or a cycle  ->  treat x/y as already
-    // page-absolute.
-    if (!parent || inProgress.has(v.id)) {
-      resolvedX.set(v.id, v.x);
-      resolvedY.set(v.id, v.y);
-      return { x: v.x, y: v.y };
-    }
-    inProgress.add(v.id);
-    const parentAbs = resolve(parent);
-    const x = parentAbs.x + v.x;
-    const y = parentAbs.y + v.y;
-    inProgress.delete(v.id);
-    resolvedX.set(v.id, x);
-    resolvedY.set(v.id, y);
-    return { x, y };
-  }
-
-  return visuals.map((v) => {
-    const { x, y } = resolve(v);
-    if (x === v.x && y === v.y) return v;
-    return { ...v, x, y };
-  });
 }
 
 export function extractPage(section: any, canvasW: number, canvasH: number): ParsedPage {
@@ -861,44 +921,20 @@ export function extractPage(section: any, canvasW: number, canvasH: number): Par
     }
   }
 
-  // Explicitly typed (rather than left to inference) because `visualContainers`
-  // is `any` (it comes from a `section: any` input) - without this annotation
-  // every array method called on the result below would itself type as `any`
-  // and their callback parameters would trip noImplicitAny.
-  const extractedVisuals: ParsedVisual[] = visualContainers.map((vc: any, i: number) => extractVisual(vc, i));
+  const rawVisuals: ParsedVisual[] = visualContainers.map((vc: any, i: number) => extractVisual(vc, i));
 
-  // tabOrderRank must be computed from the pristine, just-extracted raw
-  // tabOrderIndex values, in one whole-page pass, before anything below
-  // (notably normalisePowerBiLayoutTabOrder, at the very end of this
-  // function) gets a chance to rewrite tabOrderIndex under its own, narrower
-  // heuristic. Order/indices are preserved 1:1, so `visualContainers[i]`
-  // below still lines up with `rankedVisuals[i]`.
-  const rankedVisuals = assignTabOrderRanks(extractedVisuals);
-
-  // Link each visual to the id of the group container it's nested inside, by
-  // name: PBIR stores nesting as `parentGroupName` on the child (carried
-  // through onto the raw visualContainer by the object spread above, for
-  // both the modern split-file PBIR path and a hypothetical legacy layout
-  // that used the same field), which names the *authoring* name of the
-  // parent group container (its own `name`), not the id extractVisual
-  // assigns. Build a name -> id lookup from every visualGroup container on
-  // this page, then resolve every child's parentGroupId against it. A
-  // parentGroupName with no matching group on this page (e.g. a stale/
-  // malformed reference) resolves to null rather than throwing, so a single
-  // bad reference degrades to "treat as top-level" instead of failing parse.
+  // Resolve each child's raw parentGroupName reference to the enclosing group container's visual id. Nested groups resolve the same way because a group can itself carry a parentGroupName.
   const groupIdByName = new Map<string, string>();
-  rankedVisuals.forEach((v, i) => {
-    if (String(v.type).toLowerCase() === "visualgroup") {
-      const rawName = String(visualContainers[i]?.name ?? v.name);
-      groupIdByName.set(rawName, v.id);
-    }
-  });
-  const linkedVisuals = rankedVisuals.map((v, i) => {
-    const rawParentName = visualContainers[i]?.parentGroupName;
-    if (rawParentName == null) return v;
-    const parentGroupId = groupIdByName.get(String(rawParentName)) ?? null;
-    return parentGroupId ? { ...v, parentGroupId } : v;
-  });
+  for (const v of rawVisuals) {
+    if (v.type === "visualGroup") groupIdByName.set(v.name, v.id);
+  }
+  for (const v of rawVisuals) {
+    if (!v.parentGroupId) continue;
+    v.parentGroupId = groupIdByName.get(v.parentGroupId) ?? null;
+  }
+
+  // Tab order is normalised per sibling level, then absolute positions and nested tab order labels are derived.
+  const visuals = finalisePageVisuals(rawVisuals);
 
   return {
     id: String(section.name ?? section.id ?? "page"),
@@ -908,7 +944,7 @@ export function extractPage(section: any, canvasW: number, canvasH: number): Par
     height: pageH,
     hidden: Boolean(cfg?.visibility === 1 || section.visibility === 1),
     pageTitleVisible,
-    visuals: normalisePowerBiLayoutTabOrder(resolveAbsolutePositions(linkedVisuals)),
+    visuals,
   };
 }
 
@@ -940,32 +976,8 @@ export async function parsePbix(file: File): Promise<ParsedReport> {
   const layout = tryParseJSON<any>(text) ?? tryParseJSON<any>(text.replace(/^\uFEFF/, ""));
   if (!layout) throw new PBIXParseError("Layout JSON could not be parsed.");
 
-  const canvasW = Number(layout?.config ? expand(layout.config)?.settings?.canvasSize?.width : 0) || Number(layout?.layoutOptimization === 0 ? 1280 : 0) || 1280;
-  const canvasH = Number(layout?.config ? expand(layout.config)?.settings?.canvasSize?.height : 0) || 720;
-
-  // Theme colours
-  const cfg = expand(layout.config) ?? {};
-  const theme = cfg?.themeCollection?.baseTheme ?? cfg?.theme ?? {};
-  const themeColors: string[] = [];
-  collect(theme, (k) => k === "dataColors" || k === "background" || k === "foreground" || k === "tableAccent").forEach((v) => {
-    if (Array.isArray(v)) v.forEach((c) => typeof c === "string" && themeColors.push(c));
-    else if (typeof v === "string") themeColors.push(v);
-  });
-
-  const sections = layout.sections ?? [];
-  // Only analyze visible tabs  -  hidden pages aren't seen by end users.
-  const pages = sections
-    .map((s: any) => extractPage(s, canvasW, canvasH))
-    .filter((p: ParsedPage) => !p.hidden);
-
-  return {
-    fileName: file.name,
-    fileSize: file.size,
-    canvasWidth: canvasW,
-    canvasHeight: canvasH,
-    themeColors: Array.from(new Set(themeColors)).slice(0, 32),
-    pages,
-  };
+  // Same build step as PBIR, so both formats produce identical results.
+  return buildReportFromLayout(layout, file.name, file.size);
 }
 
 /** Build a ParsedReport from an already-parsed Power BI layout object.
@@ -1004,5 +1016,6 @@ export function buildReportFromLayout(
     canvasHeight: canvasH,
     themeColors: Array.from(new Set(themeColors)).slice(0, 32),
     pages,
+    bookmarks: extractBookmarks(cfg),
   };
 }

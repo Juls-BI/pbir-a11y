@@ -164,6 +164,16 @@ when something is, and `2` on a genuine error (bad path, unreadable project).
 That makes `check` usable as a CI gate or a pre-commit hook, not just a
 manual report.
 
+## Review notes (not scored)
+
+After the findings, `check` prints review notes. They never change the score, the finding count or the exit code. They point to things worth a manual look in Power BI Desktop:
+
+- **Tab order:** where the authored order does not follow the layout, which visuals overlap, and visuals with no tab order.
+- **Groups:** a reminder to hide decorative elements inside groups in the Tab order pane, and a list of groups still using a default name such as "Group 1".
+- **Bookmarks:** each bookmark with the page it opens, the visuals it shows and hides, and visuals that share one position (for example a chart and a table that take turns) or overlap while it is applied. Bookmarks that point to a page that is hidden or no longer in the report are listed too.
+
+In `--json` output they are under `notes`. In the Word report they are in a "Review notes (not scored)" section.
+
 ## What's ported vs. new
 
 Everything under `src/lib/` is the existing PBIX A11y rule engine, copied
@@ -172,8 +182,9 @@ across unchanged except where noted below:
 | File | Status |
 |---|---|
 | `contrastUtils.ts`, `apca.ts`, `colourblindUtils.ts`, `contrastSuggest.ts`, `fontScaling.ts`, `clutterIndex.ts`, `customVisuals.ts` | **Unchanged.** Pure logic, no browser dependency. |
-| `rulesEngine.ts`, `pbixParser.ts` | **Extended for visual-group support, then further extended for group-scoped tab order and clutter.** `pbixParser.ts` parses and forwards a group's `groupDisplayName`, resolves each visual's `parentGroupId` (which group it sits inside, PBIR only), converts group-relative `x`/`y` into page-absolute coordinates via `resolveAbsolutePositions`, and computes a direction-safe `tabOrderRank` (1 = first, always ascending) from the raw authored tab order before Power BI's own quirky renumbering of large flat tab-order values can touch it. `rulesEngine.ts` uses `groupDisplayName` to describe groups in messages and gives groups the same `altText` presence/placeholder checks as any other visual (Desktop does offer groups a static alt-text field, and flags a group left with no name or Power BI's default name); it also scopes duplicate-tab-order detection to each sibling level (a page's top level, and each group's children, independently of each other) instead of comparing every visual on the page against every other, excludes a group's own bounding box from the clutter visual count and overlap checks (a group's box fully contains its children's, so counting it too would double-count), and adds a new advisory finding, "tab order may not follow the layout", comparing the authored tab sequence against a layout-inferred one for each sibling level. Reports with no visual groups see no change in output; a grouped report's `tabOrder` and `clutter` results can differ from before this change  -  correctly, since the earlier version didn't account for grouping at all. |
-| `pbirParser.ts` | **Lightly refactored.** The original `parsePbir(file: File)` only ever loaded a zip via a browser file-drop. It's now split into `parsePbir(file: File)` (unchanged, still there for anything browser-based) and a new `parsePbirFromZip(zip, name, size)` that takes an already-built JSZip instance. `parsePbir` calls `parsePbirFromZip` internally: no rule logic changed, only where the zip gets built. |
+| `rulesEngine.ts`, `pbixParser.ts`, `group-names.ts` | **Same rules as the PBIX A11y website.** These files are kept in step with pbiaudits.com so the CLI and the website give the same score and the same findings for the same report. Since December 2026 two rules were agreed for both: a visual stacked on another (90% covered) is treated as an overlay of it whatever their sizes, which fixes a crash on bookmark toggles, and groups count as visuals in the score. Tab order vs layout, overlapping visuals, visuals with no tab order and default group names ("Group 1") are not-scored review notes, not findings. Two additions on top of the website engine: `pbixParser.ts` reads bookmarks (`ParsedBookmark`, `extractBookmarks`) and marks visuals hidden by default (`isHiddenByDefault`), and `rulesEngine.ts` has `getBookmarkNotes` for the bookmark review notes. `finalisePageVisuals` is exported so tests can build pages the same way the parser does. |
+| `pbirParser.ts` | **Lightly refactored.** Split into `parsePbirArchive(file)` for a browser file-drop and `parsePbirFromZip(zip, name, size, { includeHidden })`, which takes an already-built JSZip instance. It also reads `definition/bookmarks/*.bookmark.json` in `bookmarks.json` order, including bookmark folders. |
+| `reviewNotes.ts` | **New.** Collects the not-scored review notes (tab order, groups, default group names, bookmarks) for the terminal output, `--json` (`notes`) and `--docx`. |
 
 Everything under `src/io/` and `src/commands/`, plus `src/cli.ts`, is new, as
 are `.claude-plugin/plugin.json` and `skills/pbir-a11y/SKILL.md` (the agent

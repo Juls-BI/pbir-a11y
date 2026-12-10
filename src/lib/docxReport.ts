@@ -18,6 +18,7 @@ import {
   ShadingType,
   BorderStyle,
 } from "docx";
+import { DEFAULT_GROUP_NAME_TEXT, GROUPS_ADVISORY_TEXT, hasReviewNotes, type ReviewNotes } from "./reviewNotes";
 import { describeVisual, type AnalysisResult, type Category, type Issue, type PageReport, type Severity } from "./rulesEngine";
 
 // Human-readable labels for the internal category keys (camelCase, meant for
@@ -177,7 +178,62 @@ function pageFindingsTable(all: { issue: Issue; visualName: string | null }[]): 
   return noBorderTable(rows);
 }
 
-export async function buildAccessibilityDocx(result: AnalysisResult, pages: PageReport[]): Promise<Buffer> {
+function bullet(text: string, level = 0): Paragraph {
+  return new Paragraph({ bullet: { level }, children: [new TextRun(text)] });
+}
+
+function labelled(label: string, text: string, level = 0): Paragraph {
+  return new Paragraph({ bullet: { level }, children: [new TextRun({ text: `${label}: `, bold: true }), new TextRun(text)] });
+}
+
+/** "Review notes (not scored)" section. Mirrors the advisory panels on the PBIX A11y website, plus bookmark notes. */
+function reviewNotesSection(notes: ReviewNotes): (Paragraph | Table)[] {
+  if (!hasReviewNotes(notes)) return [];
+  const out: (Paragraph | Table)[] = [
+    new Paragraph({ heading: HeadingLevel.HEADING_1, children: [new TextRun("Review notes (not scored)")] }),
+    new Paragraph({ children: [new TextRun("These notes do not change the score. They point to things worth a manual look in Power BI Desktop.")] }),
+  ];
+
+  if (notes.tabOrder.length) {
+    out.push(new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun("Tab order")] }));
+    for (const n of notes.tabOrder) {
+      const level = n.levelName && n.levelName !== n.pageName ? ` / ${n.levelName}` : "";
+      out.push(new Paragraph({ heading: HeadingLevel.HEADING_3, children: [new TextRun(`${n.pageName}${level}: ${n.heading}`)] }));
+      out.push(new Paragraph({ children: [new TextRun(n.message)] }));
+      n.items.forEach((item, i) =>
+        out.push(n.kind === "visual-order" ? new Paragraph({ indent: { left: 360 }, children: [new TextRun(`${i + 1}. ${item}`)] }) : bullet(item)),
+      );
+      for (const c of n.caveats ?? []) out.push(new Paragraph({ children: [new TextRun({ text: c, italics: true })] }));
+    }
+  }
+
+  if (notes.groupCount > 0) {
+    out.push(new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun(`Groups detected (${notes.groupCount})`)] }));
+    out.push(new Paragraph({ children: [new TextRun(GROUPS_ADVISORY_TEXT)] }));
+  }
+
+  if (notes.defaultGroupNames.length) {
+    out.push(new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun(`Default group names (${notes.defaultGroupNames.length})`)] }));
+    for (const d of notes.defaultGroupNames) out.push(bullet(`${d.pageName}: Group "${d.groupName}" ${DEFAULT_GROUP_NAME_TEXT}`));
+  }
+
+  if (notes.bookmarks.length) {
+    out.push(new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun(`Bookmarks (${notes.bookmarks.length})`)] }));
+    for (const b of notes.bookmarks) {
+      const where = b.folderName ? `${b.folderName} / ${b.bookmarkName}` : b.bookmarkName;
+      out.push(new Paragraph({ heading: HeadingLevel.HEADING_3, children: [new TextRun(`${where} (${b.pageName ?? "page not in this audit"})`)] }));
+      out.push(new Paragraph({ children: [new TextRun(b.message)] }));
+      if (b.shows.length) out.push(labelled("Shows", b.shows.join(", ")));
+      if (b.hides.length) out.push(labelled("Hides", b.hides.join(", ")));
+      for (const o of b.overlaps) out.push(labelled("Overlap", o));
+    }
+  }
+
+  out.push(new Paragraph({ text: "" }));
+  return out;
+}
+
+export async function buildAccessibilityDocx(result: AnalysisResult, pages: PageReport[], notes?: ReviewNotes): Promise<Buffer> {
   const generatedOn = new Date().toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
 
   const children: (Paragraph | Table)[] = [
@@ -250,6 +306,8 @@ export async function buildAccessibilityDocx(result: AnalysisResult, pages: Page
     }
     children.push(new Paragraph({ text: "" }));
   }
+
+  if (notes) children.push(...reviewNotesSection(notes));
 
   children.push(
     new Paragraph({

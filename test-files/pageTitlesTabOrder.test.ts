@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { analyzeFixture, pageIssuesByCategory, pageIssuesByVisualId } from "./testHelpers";
-import type { Issue } from "../src/lib/rulesEngine";
+import { getTabOrderNotesForPage, type Issue } from "../src/lib/rulesEngine";
 
 async function pageIssuesById(category: Issue["category"]) {
   return pageIssuesByCategory(await analyzeFixture(), category);
@@ -48,53 +48,28 @@ test("a decorative shape nested inside a group is still flagged for a non-hidden
 });
 
 test("a page with unique tab orders and no focusable decorative shapes has no duplicate or decorative-focusable findings", async () => {
-  // Page1's authored tab order values (visGoodAlt=1, visMissingAlt=2,
-  // visInGroupMissingAlt=3) are all unique and there's no focusable
-  // decorative shape here, so neither of those two checks should fire. This
-  // no longer asserts a wholly empty array: Page1's groupA has its two
-  // children's authored order (visInGroupMissingAlt first, since a HIGHER
-  // tabOrderIndex is earlier - see buildAuthoredOrder in rulesEngine.ts)
-  // running opposite to their top-to-bottom layout order (visGoodAlt sits
-  // above visInGroupMissingAlt once absolute position is resolved), which
-  // correctly trips the new tabOrder/layout-mismatch warning added alongside
-  // group-aware tab order scoping - see tabOrderLayoutMismatchIssues.
+  // Page1's authored tab order values (visGoodAlt=1, visMissingAlt=2, visInGroupMissingAlt=3) are all unique and there's no focusable decorative shape here, so neither of those two checks should fire.
   const issues = await pageIssuesById("tabOrder");
   const found = issues.get("Page1") ?? [];
   assert.deepEqual(found.filter((i) => i.id.includes("duplicate") || i.id.includes("decorative-focusable")), []);
 });
 
-test("Page1's group-scoped tab order does not match its layout, and is flagged as a per-group, advisory-only finding", async () => {
-  const issues = await pageIssuesById("tabOrder");
-  const found = (issues.get("Page1") ?? []).filter((i) => i.id.startsWith("Page1-tab-layout-mismatch"));
-  assert.equal(found.length, 1);
-  assert.equal(found[0].id, "Page1-tab-layout-mismatch-groupA");
-  assert.equal(found[0].severity, "warn");
-  assert.equal(found[0].visualId, "groupA");
-  assert.match(found[0].title, /inside group "KPI Group"/);
+test("Page1's group children are authored in the same order as their layout, so there is no tab order note", async () => {
+  // Ranked lowest first (as on the website), visGoodAlt=1 comes before visInGroupMissingAlt=3, and visGoodAlt also sits above it on the page.
+  const result = await analyzeFixture();
+  const page = result.pages.find((p) => p.page.id === "Page1")!;
+  assert.deepEqual(getTabOrderNotesForPage(page.page).filter((n) => n.kind === "visual-order"), []);
 });
 
-// Page8 is a real PBIR fixture (not in-memory) proving the full chain end to
-// end: pbirParser reads each visual.json's `parentGroupName`, pbixParser's
-// extractPage resolves it to `parentGroupId` and then to a page-absolute x/y
-// via resolveAbsolutePositions, assignTabOrderRanks computes tabOrderRank
-// from the pristine raw values, and normalisePowerBiLayoutTabOrder
-// separately renumbers tabOrder/tabOrderIndex (unrelated to tabOrderRank) -
-// all before tabOrderRulesForPage ever runs. Raw tabOrder values: groupB=4000,
-// topSibling=3000, childA=1000, childB=2000, giving tabOrderRank groupB=1,
-// topSibling=2, childB=3, childA=4 (rank 1 = largest raw value = first). See
-// its visual.json files for the raw layout.
-test("Page8: a group's internal tab order vs. layout mismatch is detected without disturbing the top-level sequence it sits in", async () => {
-  const issues = await pageIssuesById("tabOrder");
-  const found = issues.get("Page8") ?? [];
-  const mismatches = found.filter((i) => i.id.startsWith("Page8-tab-layout-mismatch"));
+// Page8 is a real PBIR fixture (not in-memory) proving the full chain end to end: pbirParser reads each visual.json's parentGroupName, extractPage resolves it to parentGroupId, and finalisePageVisuals works out page positions and nested tab order labels before the tab order notes run. Raw tabOrder values: groupB=4000, topSibling=3000, childA=1000, childB=2000. Steps of 1000 are ranked highest first, as Power BI stores them.
+test("Page8: a group's internal tab order vs. layout difference gets a note without disturbing the top-level sequence it sits in", async () => {
+  const result = await analyzeFixture();
+  const page = result.pages.find((p) => p.page.id === "Page8")!;
+  const notes = getTabOrderNotesForPage(page.page).filter((n) => n.kind === "visual-order");
 
-  // Top level (groupB, topSibling) is authored in the same order its layout
-  // suggests (groupB on the left, topSibling on the right), so only the
-  // group-internal level should be flagged - not a plain "Page8-tab-layout-
-  // mismatch" with no group suffix.
-  assert.equal(mismatches.length, 1);
-  assert.equal(mismatches[0].id, "Page8-tab-layout-mismatch-groupB");
-  assert.equal(mismatches[0].severity, "warn");
-  assert.equal(mismatches[0].visualId, "groupB");
-  assert.match(mismatches[0].title, /inside group "Grouped KPIs"/);
+  // The top level (groupB, topSibling) is authored in the same order as its layout, so only the group-internal level gets a note.
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].levelName, "Grouped KPIs");
+  assert.match(notes[0].heading, /in group "Grouped KPIs"/);
+  assert.equal(notes[0].firstDifference, 1);
 });

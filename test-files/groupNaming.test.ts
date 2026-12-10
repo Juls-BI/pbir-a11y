@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { analyzeFixture, visualIssuesByCategory } from "./testHelpers";
 import { loadPbirFromFolder } from "../src/io/loadFromFolder";
 import { analyze, ALL_CHECKS } from "../src/lib/rulesEngine";
+import { findDefaultGroupNames } from "../src/lib/group-names";
 
 async function visualTitleIssuesById() {
   return visualIssuesByCategory(await analyzeFixture(), "visualTitles");
@@ -14,12 +15,12 @@ test("a visual group with a real author-given name is not flagged", async () => 
   assert.deepEqual(issues.get("groupA"), []);
 });
 
-test("a visual group left with Power BI's default name is flagged, advisory-only", async () => {
+test("a visual group left with Power BI's default name is listed in the default group names advisory, not as a finding", async () => {
   const issues = await visualTitleIssuesById();
-  const groupIssues = issues.get("groupDefaultName") ?? [];
-  assert.equal(groupIssues.length, 1);
-  assert.equal(groupIssues[0].id, "groupDefaultName-group-name-default");
-  assert.equal(groupIssues[0].severity, "info");
+  assert.deepEqual(issues.get("groupDefaultName") ?? [], []);
+  const result = await analyzeFixture();
+  const defaults = findDefaultGroupNames(result);
+  assert.ok(defaults.length >= 1, "expected at least one default group name in the advisory");
 });
 
 test("an info-severity group-naming issue does not change summary.overallScore", async () => {

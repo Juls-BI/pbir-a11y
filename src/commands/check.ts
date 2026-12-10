@@ -12,6 +12,7 @@ import {
 } from "../lib/rulesEngine";
 import { PBIRParseError } from "../lib/pbirParser";
 import { buildAccessibilityDocx } from "../lib/docxReport";
+import { bookmarkNoteLines, buildReviewNotes, DEFAULT_GROUP_NAME_TEXT, GROUPS_ADVISORY_TEXT, hasReviewNotes, type ReviewNotes } from "../lib/reviewNotes";
 
 interface CheckOptions {
   json?: boolean;
@@ -89,15 +90,18 @@ export function registerCheckCommand(program: Command): void {
           );
         }
 
+        const notes = buildReviewNotes(result, pages, { tabOrder: selection.tabOrder });
+
         if (opts.json) {
-          process.stdout.write(JSON.stringify({ ...result, pages }, null, 2) + "\n");
+          process.stdout.write(JSON.stringify({ ...result, pages, notes }, null, 2) + "\n");
         } else {
           printHuman(result, pages, warnings);
+          printNotes(notes);
         }
 
         if (opts.docx) {
           const outPath = nodePath.resolve(opts.docx);
-          const buffer = await buildAccessibilityDocx(result, pages);
+          const buffer = await buildAccessibilityDocx(result, pages, notes);
           fs.mkdirSync(nodePath.dirname(outPath), { recursive: true });
           fs.writeFileSync(outPath, buffer);
           console.log(`Word report written to ${outPath}`);
@@ -156,5 +160,44 @@ function printHuman(
 
   if (result.summary.issueCount === 0) {
     console.log("No issues found for the selected checks.\n");
+  }
+}
+
+function printNotes(notes: ReviewNotes): void {
+  if (!hasReviewNotes(notes)) return;
+  console.log("Review notes (not scored)");
+  console.log("These notes do not change the score. They point to things worth a manual look.\n");
+
+  if (notes.tabOrder.length) {
+    console.log("Tab order");
+    for (const n of notes.tabOrder) {
+      const level = n.levelName && n.levelName !== n.pageName ? ` / ${n.levelName}` : "";
+      console.log(`  · ${n.pageName}${level}: ${n.heading}`);
+      console.log(`      ${n.message}`);
+      n.items.forEach((item, i) => console.log(`      ${n.kind === "visual-order" ? `${i + 1}.` : "-"} ${item}`));
+      for (const c of n.caveats ?? []) console.log(`      note: ${c}`);
+    }
+    console.log("");
+  }
+
+  if (notes.groupCount > 0) {
+    console.log(`Groups detected (${notes.groupCount})`);
+    console.log(`  ${GROUPS_ADVISORY_TEXT}\n`);
+  }
+
+  if (notes.defaultGroupNames.length) {
+    console.log(`Default group names (${notes.defaultGroupNames.length})`);
+    for (const d of notes.defaultGroupNames) console.log(`  · ${d.pageName}: Group "${d.groupName}" ${DEFAULT_GROUP_NAME_TEXT}`);
+    console.log("");
+  }
+
+  if (notes.bookmarks.length) {
+    console.log(`Bookmarks (${notes.bookmarks.length})`);
+    for (const b of notes.bookmarks) {
+      const [first, ...rest] = bookmarkNoteLines(b);
+      console.log(`  · ${first}`);
+      for (const line of rest) console.log(`    ${line}`);
+    }
+    console.log("");
   }
 }

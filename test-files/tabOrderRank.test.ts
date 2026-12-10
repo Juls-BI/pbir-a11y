@@ -1,79 +1,56 @@
-// Direct unit tests for assignTabOrderRanks (pbixParser.ts) - the fix for the
-// tabOrderIndex direction ambiguity: normalisePowerBiLayoutTabOrder rewrites
-// tabOrderIndex into an ascending (1 = first) rank ONLY for pages whose raw
-// values are all unique, non-negative multiples of 1000, and otherwise
-// leaves it as the raw value, where empirically descending (largest = first)
-// is correct - the same field means opposite things depending on which case
-// applies. tabOrderRank removes that ambiguity: it's always "ascending, 1 =
-// first", computed once per page from the untouched raw value, with the same
-// algorithm regardless of the raw values' magnitude.
+// Unit tests for the tab order labels built by finalisePageVisuals (pbixParser.ts). These follow the PBIX A11y website rules: authored tab order values are ranked from 1 inside each sibling level (visuals that share a parent group), and the label walks up the group chain, for example "2.1" for the first visual inside the second top-level item.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assignTabOrderRanks } from "../src/lib/pbixParser";
+import { finalisePageVisuals } from "../src/lib/pbixParser";
 import { makeVisual } from "./testHelpers";
 
-test("assignTabOrderRanks: real flat-page sample (25/20/15/10/5/0) ranks 1..6 in that same visual order", () => {
-  const visuals = [
-    makeVisual({ id: "infoButton", type: "actionButton", tabOrderIndex: 25 }),
-    makeVisual({ id: "pageTitle", type: "textbox", tabOrderIndex: 20 }),
-    makeVisual({ id: "card", type: "cardVisual", tabOrderIndex: 15 }),
-    makeVisual({ id: "controlChart", type: "lineChart", tabOrderIndex: 10 }),
-    makeVisual({ id: "upperText", type: "textbox", tabOrderIndex: 5 }),
-    makeVisual({ id: "lowerBox", type: "shape", tabOrderIndex: 0 }),
-  ];
+function labels(visuals: ReturnType<typeof makeVisual>[]): Map<string, string | null> {
+  return new Map(finalisePageVisuals(visuals).map((v) => [v.id, v.tabOrderLabel]));
+}
 
-  const ranked = assignTabOrderRanks(visuals);
-  const rankById = new Map(ranked.map((v) => [v.id, v.tabOrderRank]));
-
-  assert.equal(rankById.get("infoButton"), 1);
-  assert.equal(rankById.get("pageTitle"), 2);
-  assert.equal(rankById.get("card"), 3);
-  assert.equal(rankById.get("controlChart"), 4);
-  assert.equal(rankById.get("upperText"), 5);
-  assert.equal(rankById.get("lowerBox"), 6);
+test("small authored values are ranked lowest first", () => {
+  const byId = labels([
+    makeVisual({ id: "c", type: "cardVisual", tabOrderIndex: 15 }),
+    makeVisual({ id: "a", type: "textbox", tabOrderIndex: 0 }),
+    makeVisual({ id: "b", type: "lineChart", tabOrderIndex: 5 }),
+  ]);
+  assert.equal(byId.get("a"), "1");
+  assert.equal(byId.get("b"), "2");
+  assert.equal(byId.get("c"), "3");
 });
 
-test("assignTabOrderRanks: grouped-style sample (2000/1000/0) ranks 1..3 in that same visual order - identical algorithm, no special-casing for magnitude", () => {
-  const visuals = [
+test("Power BI layout values in steps of 1000 are ranked highest first", () => {
+  const byId = labels([
+    makeVisual({ id: "childC", type: "cardVisual", tabOrderIndex: 0 }),
     makeVisual({ id: "childA", type: "cardVisual", tabOrderIndex: 2000 }),
     makeVisual({ id: "childB", type: "cardVisual", tabOrderIndex: 1000 }),
-    makeVisual({ id: "childC", type: "cardVisual", tabOrderIndex: 0 }),
-  ];
-
-  const ranked = assignTabOrderRanks(visuals);
-  const rankById = new Map(ranked.map((v) => [v.id, v.tabOrderRank]));
-
-  assert.equal(rankById.get("childA"), 1);
-  assert.equal(rankById.get("childB"), 2);
-  assert.equal(rankById.get("childC"), 3);
+  ]);
+  assert.equal(byId.get("childA"), "1");
+  assert.equal(byId.get("childB"), "2");
+  assert.equal(byId.get("childC"), "3");
 });
 
-test("assignTabOrderRanks leaves tabOrderIndex/tabOrder completely untouched", () => {
-  const visuals = [
-    makeVisual({ id: "a", type: "barChart", tabOrderIndex: 25 }),
-    makeVisual({ id: "b", type: "barChart", tabOrderIndex: 5 }),
-  ];
-  const ranked = assignTabOrderRanks(visuals);
-  const byId = new Map(ranked.map((v) => [v.id, v]));
-
-  // Same raw display values as before - nothing that reads tabOrderIndex/
-  // tabOrder for display (or any pre-existing consumer) sees any change.
-  assert.equal(byId.get("a")!.tabOrderIndex, 25);
-  assert.equal(byId.get("a")!.tabOrder, 25);
-  assert.equal(byId.get("b")!.tabOrderIndex, 5);
-  assert.equal(byId.get("b")!.tabOrder, 5);
+test("visuals inside a group get a nested label under the group's own position", () => {
+  const byId = labels([
+    makeVisual({ id: "title", type: "textbox", tabOrderIndex: 1 }),
+    makeVisual({ id: "group", type: "visualGroup", tabOrderIndex: 2 }),
+    makeVisual({ id: "inner2", type: "cardVisual", tabOrderIndex: 2, parentGroupId: "group" }),
+    makeVisual({ id: "inner1", type: "cardVisual", tabOrderIndex: 1, parentGroupId: "group" }),
+  ]);
+  assert.equal(byId.get("title"), "1");
+  assert.equal(byId.get("group"), "2");
+  assert.equal(byId.get("inner1"), "2.1");
+  assert.equal(byId.get("inner2"), "2.2");
 });
 
-test("assignTabOrderRanks skips hidden and unauthored visuals, leaving their tabOrderRank null", () => {
-  const hidden = makeVisual({ id: "hidden", type: "shape", tabOrderIndex: 99, isHiddenFromTabOrder: true });
-  const unauthored = makeVisual({ id: "unauthored", type: "shape" });
-  const authored = makeVisual({ id: "authored", type: "shape", tabOrderIndex: 1 });
-
-  const ranked = assignTabOrderRanks([hidden, unauthored, authored]);
-  const byId = new Map(ranked.map((v) => [v.id, v.tabOrderRank]));
-
+test("visuals hidden from tab order or with no authored value get no label", () => {
+  const byId = labels([
+    makeVisual({ id: "hidden", type: "shape", tabOrderIndex: 99, isHiddenFromTabOrder: true }),
+    makeVisual({ id: "unauthored", type: "shape" }),
+    makeVisual({ id: "authored", type: "shape", tabOrderIndex: 1 }),
+  ]);
   assert.equal(byId.get("hidden"), null);
   assert.equal(byId.get("unauthored"), null);
-  assert.equal(byId.get("authored"), 1);
+  assert.equal(byId.get("authored"), "1");
 });
